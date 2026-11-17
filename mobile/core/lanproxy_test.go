@@ -129,11 +129,23 @@ func TestLANHTTPConnect(t *testing.T) {
 	if got := <-f.targets; got != "example.com:443" {
 		t.Fatalf("opened %q", got)
 	}
-	// Counted, labelled with the client.
-	f.hosts.mu.Lock()
-	defer f.hosts.mu.Unlock()
-	row := f.hosts.rows["example.com:443"]
-	if row == nil || row.App == nil || !strings.HasPrefix(*row.App, "LAN ") || row.Up < 4 {
+	// Counted, labelled with the client. The upload is counted when the
+	// write to the target returns, on the other copy goroutine - which can
+	// be after the echo has already come back here - so wait for it.
+	var row hostRow
+	found := false
+	for deadline := time.Now().Add(2 * time.Second); ; {
+		f.hosts.mu.Lock()
+		if r := f.hosts.rows["example.com:443"]; r != nil {
+			row, found = *r, true
+		}
+		f.hosts.mu.Unlock()
+		if (found && row.Up >= 4) || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !found || row.App == nil || !strings.HasPrefix(*row.App, "LAN ") || row.Up < 4 {
 		t.Fatalf("hosts row: %+v", row)
 	}
 }
