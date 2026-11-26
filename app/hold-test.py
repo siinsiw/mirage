@@ -420,8 +420,11 @@ def test_the_exercise_runs_only_where_it_is_told_twice():
     last = run[closing:]
     assert last.index('$left = Unblock-MirageOutbound') \
         < last.index('& $manual') \
-        < last.index('$again = Unblock-MirageOutbound') \
-        < last.index('Remove-Item -LiteralPath $MirageKillKey')
+        < last.index('$again = Unblock-MirageOutbound')
+    # And it never deletes the firewall hold's key itself: if something is
+    # still held at the end, what that key saved is the only record of how
+    # the firewall was.
+    assert 'Remove-Item -LiteralPath $MirageKillKey' not in body
     assert 'timeout' not in ex.main.__code__.co_names, \
         'killed by a timeout, it would not reach the lifting'
     assert hold.MANUAL_LIFT in body
@@ -897,6 +900,197 @@ def test_placing_and_lifting_against_an_engine_of_paper():
         # The README's lines declare what they then call.
         assert 'manual: FwpmEngineClose0,FwpmEngineOpen0,' \
             'FwpmFilterDeleteByKey0' in lines, lines[-3:]
+
+
+# ------------------------------------ the word of the hold, over stand-ins
+
+# Enter-MirageDeepHold and Exit-MirageDeepHold are what keep the word of the
+# hold true, and they are run here as they are - with the registry played by
+# a variable and Windows by another. Nothing else of hold.py's PowerShell is
+# in the child at all, so a stand-in that is missing is "no such command",
+# never the real one.
+WORD_PS = r'''
+param([string] $Dir)
+$ErrorActionPreference = 'Stop'
+function Get-MirageHoldMark { return [string]$script:mark }
+function Set-MirageHoldMark {
+    param([string] $Value)
+    $script:writes++
+    if ($script:deaf -eq 'always' -or ($script:deaf -eq 'later' -and $script:writes -gt 1)) { return $false }
+    $script:mark = $Value
+    return $true
+}
+function Remove-MirageHoldMark { $script:mark = '' }
+function Open-MirageHold { if (-not $script:compiles) { return 'it cannot be compiled' } }
+function Set-MirageDeepHold {
+    param([string] $Plan)
+    $script:asked++
+    $script:markWhenAsked = $script:mark
+    if ($script:place -eq 'placed') { $script:filters = $true; return }
+    if ($script:place -eq 'refused') { return 'Windows refused' }
+    if ($script:place -eq 'lost') { $script:filters = $false; return 'Windows refused, after the old ones went' }
+    $script:filters = $true
+    return 'placed, and then something threw'
+}
+function Clear-MirageDeepHold {
+    $script:asked++
+    if ($script:clear -eq 'lifts') { $script:filters = $false; return }
+    return 'Windows refused'
+}
+function Test-MirageDeepHold { if ($script:answers) { return [bool]$script:filters } }
+
+. ([ScriptBlock]::Create([IO.File]::ReadAllText((Join-Path $Dir 'word.ps1'))))
+
+function Kind($why) {
+    if ($null -eq $why) { return 'none' }
+    if ($why -is [string] -and $why) { return 'said' }
+    return 'other'
+}
+
+foreach ($was in '', 'placing', '1') {
+    foreach ($before in $false, $true) {
+        foreach ($compiles in $true, $false) {
+            foreach ($deaf in 'no', 'always', 'later') {
+                foreach ($place in 'placed', 'refused', 'lost', 'threw') {
+                    foreach ($answers in $true, $false) {
+                        $script:mark = $was; $script:filters = $before
+                        $script:compiles = $compiles; $script:deaf = $deaf
+                        $script:place = $place; $script:answers = $answers
+                        $script:asked = 0; $script:writes = 0; $script:markWhenAsked = '-'
+                        $why = Enter-MirageDeepHold 'a plan'
+                        'enter ' + (@($was, [int]$before, [int]$compiles, $deaf, $place, [int]$answers, $script:mark, [int]$script:filters, (Kind $why), $script:asked, $script:markWhenAsked) -join '|')
+                    }
+                }
+            }
+        }
+    }
+}
+foreach ($was in '', 'placing', '1') {
+    foreach ($before in $false, $true) {
+        foreach ($clear in 'lifts', 'refuses') {
+            $script:mark = $was; $script:filters = $before; $script:clear = $clear
+            $script:asked = 0
+            $why = Exit-MirageDeepHold
+            'exit ' + (@($was, [int]$before, $clear, $script:mark, [int]$script:filters, (Kind $why), $script:asked) -join '|')
+        }
+    }
+}
+'''
+
+
+def _function(name):
+    """One function of hold.HOLD_PS, as text: from its first line to the
+    closing brace in the first column."""
+    found = re.search(r'^function ' + re.escape(name) + r' \{\n.*?^\}\n',
+                      hold.HOLD_PS, re.S | re.M)
+    assert found, name
+    return found.group(0)
+
+
+def test_the_word_of_the_hold_is_kept_true():
+    word = _function('Enter-MirageDeepHold') + '\n' \
+        + _function('Exit-MirageDeepHold')
+    # The two reach Windows and the registry only through these, which is
+    # what lets them be run here: nothing in their text could touch either.
+    stood_in = {'Open-MirageHold', 'Get-MirageHoldMark', 'Set-MirageHoldMark',
+                'Remove-MirageHoldMark', 'Set-MirageDeepHold',
+                'Clear-MirageDeepHold', 'Test-MirageDeepHold'}
+    code = '\n'.join(line.split('#', 1)[0] for line in word.splitlines())
+    called = set(re.findall(r'\b[A-Z][a-z]+-[A-Z]\w+', code)) \
+        - {'Enter-MirageDeepHold', 'Exit-MirageDeepHold'}
+    assert called == stood_in, called ^ stood_in
+    for name in stood_in:
+        assert re.search(r'^function ' + name + r'\b', WORD_PS, re.M), name
+    for never in ('Add-Type', 'MirageHold.', 'HKLM', 'Fwpm', 'NetFirewall',
+                  'netsh', 'Item', 'Registry', 'Start-Process', 'Invoke-',
+                  '::', '&'):
+        assert never not in code, never
+    for never in ('Add-Type', 'MirageHold.', 'HKLM', 'Fwpm', 'NetFirewall',
+                  'netsh', 'Registry', 'Start-Process', 'hold.cs'):
+        assert never not in WORD_PS, never
+    # And the firewall's hold goes through these two, not round them.
+    block = tun.KILL_PS[len(hold.HOLD_PS):]
+    assert '$deepWhy = Enter-MirageDeepHold $Deep' in block
+    assert '$why = Exit-MirageDeepHold' in block
+    for raw in ('Set-MirageDeepHold', 'Clear-MirageDeepHold',
+                'Set-MirageHoldMark', 'Remove-MirageHoldMark'):
+        assert raw not in block, raw
+
+    ps = _powershell()
+    if not ps:
+        print('  (skipped: needs Windows PowerShell)')
+        return
+    with tempfile.TemporaryDirectory() as d:
+        _write(d, 'word.ps1', word)
+        _write(d, 'driver.ps1', WORD_PS)
+        done = subprocess.run(
+            [ps, '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+             '-File', os.path.join(d, 'driver.ps1'), '-Dir', d],
+            capture_output=True, text=True, timeout=300)
+    out = done.stdout.replace('\r\n', '\n')
+    assert done.returncode == 0 and not done.stderr.strip(), \
+        (out[-2000:], done.stderr[-2000:])
+    lines = [x for x in out.split('\n') if x.strip()]
+    enter = [x[6:].split('|') for x in lines if x.startswith('enter ')]
+    leave = [x[5:].split('|') for x in lines if x.startswith('exit ')]
+    assert len(enter) == 3 * 2 * 2 * 3 * 4 * 2 and len(leave) == 12, \
+        (len(enter), len(leave), lines[-5:])
+    assert len(lines) == len(enter) + len(leave), 'nothing else was printed'
+
+    for row in enter:
+        was, deaf, place, mark, kind, at_ask = \
+            row[0], row[3], row[4], row[6], row[8], row[10]
+        before, compiles, answers, after, asked = \
+            (int(row[i]) for i in (1, 2, 5, 7, 9))
+        assert kind in ('none', 'said'), row
+        failed = kind == 'said'
+        # What cannot be compiled asks nothing of Windows and writes no
+        # word: one written there could never be cleared.
+        if not compiles:
+            assert failed and asked == 0 and mark == was, row
+        # Windows is asked only once "placing" is written down.
+        if asked:
+            assert asked == 1 and at_ask == 'placing', row
+        # Filters are never left with no word of them. (Unless that is how
+        # the machine was found, with nothing to be learned or written.)
+        if after and not (before and not was):
+            assert mark, row
+        # "Placed" is only ever written over filters that are there. (The
+        # same exception: found saying so, with no way to find out.)
+        if mark == '1' and not after:
+            assert was == '1' and not before and (
+                not compiles or (deaf == 'always' and not answers)), row
+        # "Nothing to say" means placed, asked about, there, and written.
+        if not failed:
+            assert mark == '1' and after and place == 'placed' \
+                and answers and compiles, row
+        if compiles and deaf == 'no' and place == 'placed' and answers:
+            assert not failed and mark == '1', row
+        # Known to be gone: no word is left.
+        if compiles and answers and not after:
+            assert mark == '', row
+        # Windows cannot be asked: the word is "placing" - lifting acts on
+        # it, nobody reads it as held - whatever it was before.
+        if compiles and not answers and deaf != 'always':
+            assert mark == 'placing', row
+        # Not placed, and Windows has filters: the word from before stands.
+        if compiles and deaf == 'no' and answers and after and failed:
+            assert mark == (was or 'placing'), row
+
+    for row in leave:
+        was, clear, mark, kind = row[0], row[2], row[3], row[5]
+        before, after, asked = (int(row[i]) for i in (1, 4, 6))
+        assert kind in ('none', 'said'), row
+        if not was:
+            # No word: Windows is not even asked.
+            assert (mark, after, asked, kind) == ('', before, 0, 'none'), row
+        elif clear == 'lifts':
+            # On any word, placed or only begun.
+            assert (mark, after, asked, kind) == ('', 0, 1, 'none'), row
+        else:
+            # Refused: the word stays, and so "held" stays what is said.
+            assert (mark, after, asked, kind) == (was, before, 1, 'said'), row
+    print(f'    {len(enter)} ways in and {len(leave)} ways out')
 
 
 if __name__ == '__main__':

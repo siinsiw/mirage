@@ -558,40 +558,12 @@ function Block-MirageOutbound {
         return "Windows Firewall would not hold traffic ($why), so nothing is holding it"
     }
     # And under it, the hold that the firewall's own rules cannot open
-    # (hold.py). Its word is 'placing' from before anything is asked of
-    # Windows - filters with no word of them could not be found again - and
-    # '1' only once Windows has been asked and they are there: a script that
-    # dies in between leaves a word that lifting acts on and nobody reads
-    # as "held".
+    # (hold.py, which also keeps the word of it: 'placing' from before
+    # anything is asked of Windows, and '1' only once Windows has been asked
+    # and the filters are there).
     $deepWhy = $null
     if ($Deep -and ($asLock -or -not $Lock)) {
-        $was = Get-MirageHoldMark
-        if (Set-MirageHoldMark 'placing') {
-            $deepWhy = Set-MirageDeepHold $Deep
-        } else {
-            # Nothing is placed that could not be found again.
-            $deepWhy = 'no word of it could be kept'
-        }
-        # Asked, not assumed: $true, $false, or nothing when Windows cannot
-        # be asked at all.
-        $there = Test-MirageDeepHold
-        if ($there -eq $true -and -not $deepWhy) {
-            [void](Set-MirageHoldMark '1')
-        } elseif ($there -eq $false) {
-            Remove-MirageHoldMark
-        } elseif ($was) {
-            # Not placed, with a hold from before still there, or no way to
-            # ask: its word is put back as it was.
-            [void](Set-MirageHoldMark $was)
-        } elseif ($null -eq $there) {
-            # Windows cannot be asked and there was nothing before. What
-            # cannot be compiled placed nothing, and a word left here would
-            # be one no lifting on this machine could ever clear.
-            Remove-MirageHoldMark
-        }
-        if (-not $deepWhy -and $there -ne $true) {
-            $deepWhy = 'Windows took the filters and they cannot be found'
-        }
+        $deepWhy = Enter-MirageDeepHold $Deep
     }
     $deepThere = ((Get-MirageHoldMark) -eq '1')
     $said = @()
@@ -621,12 +593,9 @@ function Unblock-MirageOutbound {
     # this). If it will not go, nothing else does: its word stays, so the
     # window goes on saying "held" - which is true - instead of
     # "disconnected" over a machine that cannot get out.
-    if (Get-MirageHoldMark) {
-        $why = Clear-MirageDeepHold
-        if ($why) {
-            return "the hold below Windows Firewall could not be lifted ($why), so traffic is still held"
-        }
-        Remove-MirageHoldMark
+    $why = Exit-MirageDeepHold
+    if ($why) {
+        return "the hold below Windows Firewall could not be lifted ($why), so traffic is still held"
     }
     # This app's key first; the old Relay's when that is all there is.
     $key = @($MirageKillKey, $LegacyKillKey) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
@@ -894,8 +863,10 @@ Set-Content -LiteralPath $done -Value 'done' -Encoding ascii
 
 # Placing the lock, run elevated after KILL_PS (Tun.set_lock). What the
 # block said goes to a file, because elevation leaves no pipe to say it
-# down: 'ok', or the reason it is not holding.
+# down: 'ok', or the reason it is not holding. 'begun' first, so that a
+# script stopped partway is told from one that was never let run.
 LOCK_ON = r'''
+Set-Content -LiteralPath {said} -Value 'begun' -Encoding utf8
 $said = Block-MirageOutbound -Programs {allow} -Lock -Deep {deep}
 if (-not $said) {{ $said = 'ok' }}
 Set-Content -LiteralPath {said} -Value $said -Encoding utf8
@@ -1621,13 +1592,22 @@ class Tun:
             said=_ps_string(self._path('lock.said'))), 'lock')
         said = self._read('lock.said')
         self._remove('lock.said')
+        # '' is a script that never ran (the prompt was refused), 'begun'
+        # one that started and never said how it went, 'ok' one with
+        # nothing to say; anything else is what it found.
         if not lock_on():
-            return False, (said if said and said != 'ok' else
-                           'Windows was not given administrator approval, so '
-                           'the lock was not placed.')
+            if not said:
+                return False, ('Windows was not given administrator approval, '
+                               'so the lock was not placed.')
+            if said in ('ok', 'begun'):
+                return False, 'Windows did not place the lock.'
+            return False, said
         if not said:
-            # On, and the script that placed it never said how it went: it
-            # was stopped partway. Not "placed, with nothing to say".
+            # On already, and nothing was let run: it is as it was.
+            return True, ''
+        if said == 'begun':
+            # Stopped partway. On, since the machine says so - but not
+            # "placed, with nothing to say".
             return True, ('Windows did not finish placing the lock, so it '
                           'may not be holding everything. Turn it off and on '
                           'again.')

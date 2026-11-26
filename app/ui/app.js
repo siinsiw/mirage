@@ -4505,6 +4505,8 @@ $('killSwitch').addEventListener('click', async () => {
     state.killSwitch = !!r.killSwitch;
     noteLocked(r.locked);
     if (r.released) window.onDisconnected({});
+    // Off, and the block it left would not lift: still blocked, with why.
+    else if (r.held) showBlocked(r.held);
   }
   sw.setAttribute('aria-checked', String(state.killSwitch !== false));
 });

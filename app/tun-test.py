@@ -443,13 +443,37 @@ def test_the_lock_is_read_off_the_machine():
             assert t.set_lock(True, [mine]) == (True, '')
             assert not os.path.exists(os.path.join(d, 'lock.said'))
 
-            # Placed, and the script never said how it went: stopped
-            # partway. On, since the machine says so - but not "fine".
-            def silent(body, stem):
+            # Begun, and the script never said how it went: stopped partway.
+            # On, since the machine says so - but not "fine".
+            def stopped(body, stem):
+                assert body.lstrip().startswith(
+                    "Set-Content -LiteralPath") and "'begun'" in body
                 placed['on'] = True
-            t._elevated_and_wait = silent
+                with open(os.path.join(d, 'lock.said'), 'w') as f:
+                    f.write('begun')
+            t._elevated_and_wait = stopped
             ok, said = t.set_lock(True, [mine])
             assert ok is True and 'did not finish placing the lock' in said
+            assert tun.LOCK_ON.index("-Value 'begun'") \
+                < tun.LOCK_ON.index('Block-MirageOutbound')
+
+            # Asked for again over a lock that is on, and the prompt
+            # refused: nothing ran, so it is as it was - not "did not
+            # finish".
+            def declined(body, stem):
+                pass
+            t._elevated_and_wait = declined
+            assert t.set_lock(True, [mine]) == (True, '')
+
+            # Begun and stopped before the lock was there at all.
+            def cut(body, stem):
+                placed['on'] = False
+                with open(os.path.join(d, 'lock.said'), 'w') as f:
+                    f.write('begun')
+            t._elevated_and_wait = cut
+            ok, said = t.set_lock(True, [mine])
+            assert ok is False and said == 'Windows did not place the lock.'
+            placed['on'] = True
 
             def half(body, stem):
                 with open(os.path.join(d, 'lock.said'), 'w') as f:
@@ -606,35 +630,32 @@ def test_the_hold_below_the_firewall_goes_with_the_firewalls():
     # Asked for by whoever blocks, and placed after the firewall's own hold
     # is whole - so there is never a moment with these filters and no key.
     undone = block.index('} catch {', block.index('New-Item -Path'))
-    mark = block.index("if (Set-MirageHoldMark 'placing') {")
-    place = block.index('Set-MirageDeepHold $Deep')
-    assert undone < mark < place
-    # The word of it is written first, and placing waits on its being
-    # there to read: filters with no word of them are filters nothing
-    # would ever lift.
-    assert 'no word of it could be kept' in block[place:]
+    place = block.index('$deepWhy = Enter-MirageDeepHold $Deep')
+    assert undone < place
+    # The word of it is hold.py's to keep, and here it is only read - as
+    # "held" only when it says placed. (hold-test.py runs the keeping of it
+    # through every way it can go; this is the order it is written in.)
+    assert "$deepThere = ((Get-MirageHoldMark) -eq '1')" in block[place:]
+    h = hold.HOLD_PS
+    enter = h[h.index('function Enter-MirageDeepHold'):
+              h.index('function Exit-MirageDeepHold')]
+    # What cannot be compiled is found out before any word is written; the
+    # word is written before Windows is asked for anything; and "placed"
+    # only after Windows was asked whether the filters are there.
+    assert enter.index('$why = Open-MirageHold') \
+        < enter.index('$was = Get-MirageHoldMark') \
+        < enter.index("if (Set-MirageHoldMark 'placing') {") \
+        < enter.index('$why = Set-MirageDeepHold $Plan') \
+        < enter.index("$why = 'no word of it could be kept'") \
+        < enter.index('$there = Test-MirageDeepHold') \
+        < enter.index('if ($there -eq $true) {') \
+        < enter.index("Set-MirageHoldMark '1'") \
+        < enter.index('} elseif ($there -eq $false) {') \
+        < enter.index('Remove-MirageHoldMark')
+    assert enter.count("Set-MirageHoldMark '1'") == 1
+    assert enter.count('Remove-MirageHoldMark') == 1
     assert "function Set-MirageHoldMark" in k
     assert "return ((Get-MirageHoldMark) -eq $Value)" in k
-    # "Placed" is written only after Windows was asked and said they are
-    # there. Until then the word is "placing", which nobody reads as held.
-    asked = block.index('$there = Test-MirageDeepHold', place)
-    sure = block.index("[void](Set-MirageHoldMark '1')")
-    assert place < asked < block.index(
-        'if ($there -eq $true -and -not $deepWhy) {') < sure
-    assert block.count("Set-MirageHoldMark '1'") == 1
-    assert "$deepThere = ((Get-MirageHoldMark) -eq '1')" in block[sure:]
-    # Not there: the word goes. A hold from before still there: its word is
-    # put back as it was. Windows cannot be asked and there was nothing
-    # before: nothing was placed, and a word left behind would be one that
-    # no lifting on such a machine could clear.
-    after = block[sure:]
-    assert after.index('} elseif ($there -eq $false) {') \
-        < after.index('Remove-MirageHoldMark') \
-        < after.index('} elseif ($was) {') \
-        < after.index('[void](Set-MirageHoldMark $was)') \
-        < after.index('} elseif ($null -eq $there) {')
-    assert after.count('Remove-MirageHoldMark') == 2
-    assert block.index('$was = Get-MirageHoldMark') < mark
     # Why it did not is said, never swallowed - and not as "nothing holds".
     assert 'could not be placed ($deepWhy), so programs with firewall ' \
            'rules of their own are not held' in block
@@ -650,19 +671,23 @@ def test_the_hold_below_the_firewall_goes_with_the_firewalls():
 
     # Lifting takes them away first. If they will not go, nothing else is
     # touched and the key stays: "held" goes on being what the window says.
-    clear = unblock.index('Clear-MirageDeepHold')
+    clear = unblock.index('$why = Exit-MirageDeepHold')
     assert clear < unblock.index('Set-NetFirewallProfile')
     assert clear < unblock.index('Remove-Item -LiteralPath $MirageKillKey')
     refused = unblock[clear:unblock.index('Set-NetFirewallProfile')]
     assert refused.index('if ($why) {') < refused.index(
         'return "the hold below Windows Firewall could not be lifted ($why), '
-        'so traffic is still held"') < refused.index('Remove-MirageHoldMark')
+        'so traffic is still held"')
     # On any word of them - placed, or only begun - and before the firewall
     # hold's own key is even looked for: with that key gone (an older copy
     # of Mirage lifted its part) the filters are still found and lifted.
-    found = unblock.index('if (Get-MirageHoldMark) {')
-    assert found < clear and found < unblock.index('$key = @($MirageKillKey')
+    assert clear < unblock.index('$key = @($MirageKillKey')
     assert '$key' not in unblock[:clear]
+    leave = h[h.index('function Exit-MirageDeepHold'):]
+    assert leave.index('if (-not (Get-MirageHoldMark)) { return }') \
+        < leave.index('$why = Clear-MirageDeepHold') \
+        < leave.index('if ($why) { return $why }') \
+        < leave.index('Remove-MirageHoldMark')
     assert "$MirageHoldKey = 'HKLM:\\SOFTWARE\\Mirage\\Hold'" in k
     assert hold.MARK_KEY == 'SOFTWARE\\Mirage\\Hold'
     assert (hold.MARK_VALUE, hold.PLACING, hold.PLACED) \

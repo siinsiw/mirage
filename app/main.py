@@ -1221,7 +1221,7 @@ class Api:
                 self._engine.tun.set_hold(on)
         except Exception:
             pass
-        released = False
+        released, held = False, ''
         # The firewall hold is one, but a hold a config connection raised is
         # Configs' own kill switch's to let go of, not this one's.
         r = self._configs.runner
@@ -1237,12 +1237,19 @@ class Api:
             except Exception:
                 pass
             self._holding = False
+            # Let go of, unless the firewall's part would not lift (the
+            # prompt refused, or Windows keeping its filters): the switch is
+            # off and the machine is still held, and the page is told that
+            # rather than "back to normal".
+            held = self._still_held()
+            if held:
+                released = False
         # A config connection follows Configs' own kill switch, set in its
         # own settings, not this one.
         update_settings(self._settings,
                         lambda st: st.__setitem__('killSwitch', on))
         return {'ok': True, 'killSwitch': on, 'released': released,
-                'locked': self._engine.tun.locked()}
+                'held': held, 'locked': self._engine.tun.locked()}
 
     def _lock_state(self):
         """tun.lock_state(), or an empty answer where it cannot be asked -
@@ -1274,18 +1281,23 @@ class Api:
             return ''
 
     def _still_held(self):
-        """Why a hold that was just told to go is still there, when the
-        lifting ran and Windows would not take its filters away - or ''.
-        Without this the page would say "disconnected" over a machine that
-        cannot get out."""
+        """Why the kill switch's hold is still there after being told to
+        go - or ''. Read off the machine, not off whether the lifting had
+        anything to say: a prompt that was refused and a script that never
+        finished say nothing, and the machine is held all the same. Without
+        this the page would say "disconnected" over a machine that cannot
+        get out."""
         try:
             t = self._engine.tun
+            if not t.held_by_kill_switch():
+                return ''
             said = t.release_said
-            if said and t.held_by_kill_switch():
+            if said:
                 return said[:1].upper() + said[1:] + '.'
         except Exception:
-            pass
-        return ''
+            return ''
+        return ('The block was not lifted: Windows was not given '
+                'administrator approval, or did not finish.')
 
     def setLockdown(self, on):
         """"Internet only through Mirage": Windows Firewall holds everything
@@ -4049,13 +4061,14 @@ class Api:
             self._engine.disconnect()
         except Exception as e:
             return {'ok': False, 'error': str(e)}
+        # The connection is down either way.
+        self._holding = False
+        self._retray('off')
         held = self._still_held()
         if held:
             # Still holding, and said as that: the page keeps "held" up and
             # shows the reason under it.
             return {'ok': False, 'error': held, 'held': True}
-        self._holding = False
-        self._retray('off')
         # Straight away rather than on the next tick: the address just
         # changed back and the window is still showing the exit's.
         threading.Thread(target=self._look_up_self, daemon=True).start()

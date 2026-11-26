@@ -1066,6 +1066,66 @@ function Test-MirageDeepHold {
         return [bool][MirageHold.Hold]::InPlace($MirageHoldKeyPattern, $MirageHoldKeyCount)
     } catch { }
 }
+
+function Open-MirageHold {
+    # Nothing when the C# is there to be used, the reason when it is not.
+    try { Use-MirageHold } catch { return (Get-MirageHoldWhy $_) }
+}
+
+# The two that the firewall's hold calls. They touch Windows only through
+# the functions above, and what they are for is the word: it must never say
+# more than is known, and never be missing over filters that are there.
+# (hold-test.py runs these two, as they are, over stand-ins for the rest.)
+
+function Enter-MirageDeepHold {
+    param([string] $Plan)
+    # Nothing when the hold is in place as asked, the reason when it is not.
+    #
+    # What cannot be compiled can place nothing, so that is found out before
+    # a word is written: on such a machine nothing could ever clear one.
+    $why = Open-MirageHold
+    if ($why) { return $why }
+    $was = Get-MirageHoldMark
+    # '@PLACING@' from before anything is asked of Windows - filters with
+    # no word of them could not be found again.
+    if (Set-MirageHoldMark '@PLACING@') {
+        $why = Set-MirageDeepHold $Plan
+    } else {
+        $why = 'no word of it could be kept'
+    }
+    # Asked, not assumed: $true, $false, or nothing when Windows cannot be
+    # asked just now.
+    $there = Test-MirageDeepHold
+    if ($there -eq $true) {
+        if (-not $why) {
+            if (-not (Set-MirageHoldMark '@PLACED@')) { $why = 'no word that it is placed could be kept' }
+        } elseif ($was) {
+            # Not placed, and the hold from before is what Windows has: its
+            # word is put back as it was.
+            [void](Set-MirageHoldMark $was)
+        }
+    } elseif ($there -eq $false) {
+        Remove-MirageHoldMark
+    }
+    # And when Windows cannot be asked, the word stays '@PLACING@' whatever
+    # it was: the filters may be there, so lifting must still act on it, and
+    # nobody may read it as "held".
+    if (-not $why) {
+        if ($null -eq $there) { $why = 'Windows could not be asked whether the filters are there' }
+        elseif (-not $there) { $why = 'Windows took the filters and they cannot be found' }
+    }
+    return $why
+}
+
+function Exit-MirageDeepHold {
+    # Lifts on any word of a hold - placed, or only begun. Nothing once the
+    # filters are gone and the word with them; the reason, and the word left
+    # as it is, while they are not.
+    if (-not (Get-MirageHoldMark)) { return }
+    $why = Clear-MirageDeepHold
+    if ($why) { return $why }
+    Remove-MirageHoldMark
+}
 ''').replace('@PROVIDER@', PROVIDER).replace('@SUBLAYER@', SUBLAYER) \
     .replace('@KEY_PATTERN@', KEY_PATTERN) \
     .replace('@KEY_COUNT@', str(KEY_COUNT)).replace('@NAME@', NAME) \

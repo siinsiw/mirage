@@ -177,11 +177,11 @@ try {
     try { $told = [string](& $manual) } catch { $told = [string]$_ }
     # If the filters would not go the first time, the lifting stopped before
     # it put the firewall back. With them removed by hand it does that now,
-    # from what the key saved - which is why the key is not simply deleted.
+    # from what the key saved. The key is never deleted here: if even this
+    # leaves something held, what it saved is the only record of how the
+    # firewall was, and the line below says so as a failure.
     $again = Unblock-MirageOutbound
     Remove-NetFirewallRule -Group 'Mirage exercise' -ErrorAction SilentlyContinue
-    Remove-NetFirewallRule -Group $MirageKillGroup -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $MirageKillKey -Recurse -Force -ErrorAction SilentlyContinue
     Note 'at the end: nothing of ours is left' (((Test-MirageDeepHold) -eq $false) -and (-not (Test-Path -LiteralPath $MirageKillKey)) -and -not (Get-MirageHoldMark)) ([string]$left + ' ' + $told + ' ' + [string]$again)
     Note 'at the end: the internet works' (Reach $probe 443) ''
     Note 'at the end: the firewall is as it was' ((Profiles) -eq $before) (Profiles)
