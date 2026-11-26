@@ -10,6 +10,7 @@ client are routed around the adapter rather than into it, that UDP is
 refused, that DNS goes where it should, and that the script handed to an
 elevated PowerShell quotes what it is given.
 """
+import inspect
 import ipaddress
 import json
 import os
@@ -714,12 +715,46 @@ def test_the_hold_below_the_firewall_goes_with_the_firewalls():
     stuck = w[up:ready]
     assert stuck.index('if ($left) {{') < stuck.index(
         'Set-Content -LiteralPath $failed -Value $left') < stuck.index('break')
-    # And the kill switch's own block asks for them with its own plan.
+    # The kill switch's own block has the place for a plan of its own.
     assert '$deep   = {deep}' in w
+    assert '$fw = Block-MirageOutbound -Programs $allow -Deep $deep' in w
+
+    # And for now it is handed none: its hold is the firewall's alone, as it
+    # was before there were filters, until they have been tried under a
+    # connection that really dropped. The kill switch is on by default, so
+    # what it places it places for everyone. An empty plan is read by the
+    # block as "none asked for", and it says nothing about filters then.
+    mine = r'C:\Programs\Mirage\Mirage.exe'
+    start = inspect.getsource(tun.Tun.start)
+    assert 'deep=_ps_string(kill_switch_plan(carriers_of_a_reconnect()))' \
+        in start
+    assert 'deep_plan(' not in start.replace('kill_switch_plan(', '')
+    was = os.environ.pop(tun.DEEP_KILL_SWITCH, None)
+    try:
+        assert tun.kill_switch_plan([mine]) == ''
+        for other in ('0', 'true', 'yes', ''):
+            os.environ[tun.DEEP_KILL_SWITCH] = other
+            assert tun.kill_switch_plan([mine]) == '', other
+        # Turned on by hand, for trying out: the plan it always had.
+        os.environ[tun.DEEP_KILL_SWITCH] = '1'
+        assert tun.kill_switch_plan([mine]) == tun.deep_plan([mine]) != ''
+    finally:
+        os.environ.pop(tun.DEEP_KILL_SWITCH, None)
+        if was is not None:
+            os.environ[tun.DEEP_KILL_SWITCH] = was
+    assert tun._ps_string('') == "''"
+    asked = block[block.index('if ($Deep -and ($asLock -or -not $Lock)) {'):]
+    assert asked.index('$deepWhy = Enter-MirageDeepHold $Deep') \
+        < asked.index('if ($deepWhy -and $deepThere) {')
+    # Lifting does not look at any of that: filters that are there go.
+    assert 'DEEP_KILL_SWITCH' not in inspect.getsource(tun.Tun._lift)
+    assert '$Deep' not in unblock
+    # The lock is asked for by name, and gets them as before.
+    assert 'deep=_ps_string(deep_plan(allow, lock=True))' \
+        in inspect.getsource(tun.Tun.set_lock)
 
     # The plan is hold.py's, for the programs a reconnect needs - with the
     # way through for the adapter only when it is the lock's.
-    mine = r'C:\Programs\Mirage\Mirage.exe'
     assert tun.deep_plan([mine]) == hold.text([mine])
     assert 'through the adapter' not in tun.deep_plan([mine])
     locked = tun.deep_plan([mine], lock=True)

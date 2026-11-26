@@ -91,16 +91,18 @@ line, until the user reconnects, presses Disconnect, or opens Mirage again.
 If sing-box itself stops, which removes the adapter, Mirage changes Windows
 Firewall to block outgoing traffic for every program except Mirage, sing-box,
 gost and the local network, with DNS blocked as well, until the user
-reconnects, presses Disconnect, or opens Mirage again. Under the firewall it
-also adds filters of its own to Windows (the Windows Filtering Platform) that
-block the same traffic, so that a program with its own allow rule in Windows
-Firewall is held too. It saves the previous firewall setting under
-`HKLM\SOFTWARE\Mirage\KillSwitch` and puts it back exactly when the block is
-lifted, and removes its filters at the same time (a note that they are in
-place is kept under `HKLM\SOFTWARE\Mirage\Hold`). The block stays across a
-restart of Windows; README explains how to lift both parts by hand if Mirage
-has been deleted. The lock ("Internet only through Mirage") is the same
-block, kept in place whenever Mirage is not connected.
+reconnects, presses Disconnect, or opens Mirage again. It saves the previous
+firewall setting under `HKLM\SOFTWARE\Mirage\KillSwitch` and puts it back
+exactly when the block is lifted. The block stays across a restart of
+Windows.
+
+The lock ("Internet only through Mirage") is the same block, kept in place
+whenever Mirage is not connected. Under the firewall the lock also adds
+filters of its own to Windows (the Windows Filtering Platform) that block the
+same traffic, so that a program with its own allow rule in Windows Firewall
+is held too. They are removed when the lock is turned off (a note that they
+are in place is kept under `HKLM\SOFTWARE\Mirage\Hold`). README explains how
+to lift both parts by hand if Mirage has been deleted.
 
 Mirage writes short diagnostic logs in `%LOCALAPPDATA%\Mirage\.state`:
 `proxy.log` (connection failures), `connect-errors.log`, `setup.log` (a

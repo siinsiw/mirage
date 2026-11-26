@@ -920,6 +920,26 @@ def deep_plan(programs, lock=False):
         return ''
 
 
+# Whether the kill switch's firewall hold also gets the filters below the
+# firewall. Not yet. They have been placed for real on a test runner only,
+# never under a connection that dropped on somebody's desktop, and the kill
+# switch is on by default: turning them on here turns them on for everyone.
+# So for now its hold is Windows Firewall's alone, as it was before there
+# were any, and the lock - which is asked for by name - is what places them.
+# Set to 1 in the environment Mirage is started from, this turns them on for
+# trying out. Lifting does not look at it: filters that are there are lifted.
+DEEP_KILL_SWITCH = 'MIRAGE_DEEP_KILL_SWITCH'
+
+
+def kill_switch_plan(programs):
+    """deep_plan() for the kill switch's own hold - or '' while that hold
+    is the firewall's alone (DEEP_KILL_SWITCH), which the block reads as
+    "no filters asked for"."""
+    if os.environ.get(DEEP_KILL_SWITCH) != '1':
+        return ''
+    return deep_plan(programs)
+
+
 def firewall_held(values_of=None):
     """Whether a firewall hold from KILL_PS is in place. Read from the key
     only an administrator can write, so this needs no elevation to ask. The
@@ -1358,7 +1378,7 @@ class Tun:
         wrapper = KILL_PS + WRAPPER.format(
             exe=_ps_string(exe),
             allow=_ps_list(carriers_of_a_reconnect()),
-            deep=_ps_string(deep_plan(carriers_of_a_reconnect())),
+            deep=_ps_string(kill_switch_plan(carriers_of_a_reconnect())),
             ui=int(os.getpid()),
             out=_ps_string(self._path('sing-box.out')),
             err=_ps_string(self._path('sing-box.err')),
