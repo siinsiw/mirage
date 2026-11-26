@@ -1,0 +1,40 @@
+name: hold exercise
+
+# Places the real hold - Windows Firewall, and Mirage's own filters under it -
+# on a throwaway Windows runner, checks who gets out, and lifts it again
+# (app/hold-exercise.py). The runner loses its internet for some seconds at a
+# time while it runs; that is what is being checked.
+#
+# Never part of a release and never run by a pull request: by hand from the
+# Actions page, or by pushing a branch named exercise-hold/<anything>.
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - 'exercise-hold/**'
+
+permissions:
+  contents: read
+
+jobs:
+  exercise:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      # The parts that need no firewall first: if the plan or the C# is
+      # wrong, that is found out before anything is placed.
+      - name: Read the hold without placing it
+        run: python app/hold-test.py
+
+      - name: Place it, check who gets out, lift it
+        env:
+          MIRAGE_SPARE_MACHINE: '1'
+        run: python app/hold-exercise.py --on-a-spare-machine

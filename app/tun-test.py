@@ -17,6 +17,7 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import hold                                                  # noqa: E402
 import tun                                                   # noqa: E402
 
 
@@ -99,8 +100,14 @@ def test_wrapper_quotes_what_it_is_given():
         stop="'s'", done="'d'", nic="'MirageTun'", watch=1234, startup=25,
         holdf="'h'", held="'hd'", watchf="'w'",
         allow=tun._ps_list([r"C:\Users\O'Brien\Mirage\Mirage.exe"]),
+        deep=tun._ps_string(tun.deep_plan(
+            [r"C:\Users\O'Brien\Mirage\Mirage.exe"])),
         config=tun._ps_string(config))
     assert r"$allow  = @('C:\Users\O''Brien\Mirage\Mirage.exe')" in text
+    # The hold below the firewall travels the same way: a plan in a quoted
+    # string, with the same program in it.
+    assert "$deep   = 'block\t" in text
+    assert r"|app|C:\Users\O''Brien\Mirage\Mirage.exe" in text
     assert "O''Brien" in text
     # The configuration travels inside the (hash-checked) script, and the
     # elevated side writes it - BOM-less, admin-only, CreateNew - where an
@@ -132,7 +139,7 @@ def test_the_kill_switch_is_a_file_the_script_reads():
     # firewall - and only once the adapter had been up.
     exited = w.index('if ($box.HasExited)')
     assert w.index('$up -and (Test-Path -LiteralPath $holdf)', exited) \
-        < w.index('Block-MirageOutbound $allow', exited)
+        < w.index('Block-MirageOutbound -Programs $allow -Deep $deep', exited)
     # A leftover firewall hold is lifted only once the new adapter is up.
     assert w.index('Unblock-MirageOutbound') > w.index('if ($seen)')
     assert w.index('Unblock-MirageOutbound') < w.index("-Value 'up'")
@@ -157,7 +164,8 @@ def test_the_kill_switch_is_a_file_the_script_reads():
 
 
 def test_the_firewall_hold_puts_back_what_it_found():
-    k = tun.KILL_PS
+    # (Past hold.py's part, which comes first and is read in its own test.)
+    k = tun.KILL_PS[len(hold.HOLD_PS):]
     # What the profiles said is saved once, before anything is changed, and
     # under HKLM - not in a folder this user can write.
     assert "HKLM:\\SOFTWARE\\Mirage\\KillSwitch" in k
@@ -230,7 +238,7 @@ def test_the_lock_is_the_hold_kept_in_place():
     unblock = k[k.index('function Unblock-MirageOutbound'):]
     # The same block, asked for as the lock's - and a block made while the
     # lock is on is the lock's whoever asks, before anything else is done.
-    assert 'param([string[]] $Programs, [switch] $Lock)' in block
+    assert 'param([string[]] $Programs, [switch] $Lock, [string] $Deep)' in block
     assert block.index('if (-not $Lock -and (Test-MirageLock)) '
                        '{ $Lock = $true }') < block.index('try {')
     # "Locked" is one value in the hold's own key, written last: after the
@@ -284,7 +292,7 @@ def test_the_lock_is_the_hold_kept_in_place():
     exited = w.index('if ($box.HasExited)')
     locked = w.index('if (Test-MirageLock) {{', exited)
     assert locked < w.index('}} elseif ($up -and (Test-Path -LiteralPath $holdf))',
-                            exited) < w.index('Block-MirageOutbound $allow')
+                            exited) < w.index('Block-MirageOutbound -Programs $allow')
     assert w.count('Block-MirageOutbound') == 1
     assert 'the lock is turned off' in w[locked:w.index('}} elseif', locked)]
 
@@ -292,21 +300,27 @@ def test_the_lock_is_the_hold_kept_in_place():
     # quoted like everything else handed to an elevated PowerShell.
     text = tun.LOCK_ON.format(
         allow=tun._ps_list([r"C:\Users\O'Brien\Mirage\Mirage.exe"]),
+        deep=tun._ps_string(tun.deep_plan(
+            [r"C:\Users\O'Brien\Mirage\Mirage.exe"], lock=True)),
         said=tun._ps_string(r"C:\Users\O'Brien\state\lock.said"))
     assert ("Block-MirageOutbound -Programs "
-            r"@('C:\Users\O''Brien\Mirage\Mirage.exe') -Lock") in text
+            r"@('C:\Users\O''Brien\Mirage\Mirage.exe') -Lock -Deep 'block"
+            ) in text
     assert r"-LiteralPath 'C:\Users\O''Brien\state\lock.said'" in text
     assert text.count('{') == text.count('}')
 
 
-def _machine(hold=None, profiles=None, rules=()):
-    """A registry to read the lock off: the hold's key, the three profiles
-    and the firewall's rules, as tun._hklm would return them."""
+def _machine(held=None, profiles=None, rules=(), mark=None):
+    """A registry to read the lock off: the hold's key, the word of the
+    filters under it, the three profiles and the firewall's rules, as
+    tun._hklm would return them."""
     profiles = profiles or {}
 
     def values_of(path):
         if path == tun.KILL_KEY:
-            return hold
+            return held
+        if path == hold.MARK_KEY:
+            return mark
         if path == tun.FW_RULES[0]:
             return {str(n): r for n, r in enumerate(rules)}
         for name, key in tun.FW_PROFILES:
@@ -359,7 +373,7 @@ def test_the_lock_is_read_off_the_machine():
         off = tun.lock_state(_machine(None, profiles={
             'Public': {'EnableFirewall': 0}}), carriers=[mine])
         assert off == {'on': False, 'problems': [], 'leaks': '',
-                       'leakCount': 0}
+                       'leakCount': 0, 'deep': False}
 
         # Nothing lets go of the lock's hold but the lock: the next
         # connection, Disconnect, quitting and Mirage opening again all end
@@ -379,11 +393,34 @@ def test_the_lock_is_read_off_the_machine():
             assert [stem for stem, _ in ran] == ['unlock']
             assert 'Unblock-MirageOutbound' in ran[0][1]
             assert ok is False and 'still on' in said, 'read back, not assumed'
+            assert 'approval' in said and t.release_said == ''
+
+            # Run, and Windows would not take the filters under the firewall
+            # away: that is said, not "you refused the prompt".
+            def stuck(body, stem):
+                ran.append((stem, body))
+                with open(os.path.join(d, stem + '.said'), 'w') as f:
+                    f.write('the hold below Windows Firewall could not be '
+                            'lifted (x), so traffic is still held')
+            t._elevated_and_wait = stuck
+            ok, said = t.set_lock(False)
+            assert ok is False and said == (
+                'The hold below Windows Firewall could not be lifted (x), so '
+                'traffic is still held.'), said
+            assert 'approval' not in said
+            assert not os.path.exists(os.path.join(d, 'unlock.said'))
+            assert t.release_said.startswith('the hold below')
+            del ran[1:]
+            t._elevated_and_wait = lambda body, stem: ran.append((stem, body))
             # The kill switch's own hold is let go as it always was.
             tun.lock_on = lambda: False
             assert t.held_by_kill_switch()
-            t.release_firewall()
+            assert t.release_firewall() is False
             assert [stem for stem, _ in ran] == ['unlock', 'release']
+            # Nothing said this time, so nothing left over from the last.
+            assert t.release_said == ''
+            assert '$said = Unblock-MirageOutbound' in ran[1][1]
+            assert 'release.said' in ran[1][1]
 
             # Turning it on: on only if the machine says so afterwards, and
             # what the firewall said comes back with it.
@@ -405,6 +442,14 @@ def test_the_lock_is_read_off_the_machine():
             t._elevated_and_wait = works
             assert t.set_lock(True, [mine]) == (True, '')
             assert not os.path.exists(os.path.join(d, 'lock.said'))
+
+            # Placed, and the script never said how it went: stopped
+            # partway. On, since the machine says so - but not "fine".
+            def silent(body, stem):
+                placed['on'] = True
+            t._elevated_and_wait = silent
+            ok, said = t.set_lock(True, [mine])
+            assert ok is True and 'did not finish placing the lock' in said
 
             def half(body, stem):
                 with open(os.path.join(d, 'lock.said'), 'w') as f:
@@ -469,17 +514,196 @@ def test_what_the_lock_does_not_hold_is_said():
     assert tun.parse_rule(rules[0])['App'] == [
         r'C:\Program Files\Google\Chrome\chrome.exe']
 
-    # Said in the window whether the lock is on or not, with who it is.
-    hold = {'Lock': '1', 'Programs': mirage}
-    for on in (hold, None):
-        state = tun.lock_state(_machine(on, rules=rules), carriers=[mirage])
-        assert state['on'] is bool(on) and state['leakCount'] == 4
-        assert state['problems'] == []
-        assert state['leaks'].startswith(
-            'Not held: chrome.exe, svchost.exe, system and 1 more, plus 1 '
-            'Store app rule.'), state['leaks']
-    clean = tun.lock_state(_machine(hold), carriers=[])
-    assert clean == {'on': True, 'problems': [], 'leaks': '', 'leakCount': 0}
+    # Said in the window of a lock that is on with nothing under the
+    # firewall's own hold, with who it is.
+    held = {'Lock': '1', 'Programs': mirage}
+    state = tun.lock_state(_machine(held, rules=rules), carriers=[mirage])
+    assert state['on'] is True and state['leakCount'] == 4
+    assert state['problems'] == [] and state['deep'] is False
+    assert state['leaks'].startswith(
+        'Not held: chrome.exe, svchost.exe, system and 1 more, plus 1 '
+        'Store app rule.'), state['leaks']
+    clean = tun.lock_state(_machine(held), carriers=[])
+    assert clean == {'on': True, 'problems': [], 'leaks': '', 'leakCount': 0,
+                     'deep': False}
+    # Not of a lock that is off: whether the filters under the firewall
+    # will take on this machine is not known until it is turned on, and a
+    # list of programs it "would not hold" would be wrong wherever they do.
+    off = tun.lock_state(_machine(None, rules=rules), carriers=[mirage])
+    assert off == {'on': False, 'problems': [], 'leaks': '', 'leakCount': 0,
+                   'deep': False}
+
+    # With those filters in place (the block says so, in a key of their
+    # own) the same rules let nothing out, and a profile's firewall being
+    # off or set back to Allow opens nothing: neither is said.
+    placed = {'Deep': '1'}
+    assert tun.deep_held(_machine(held, mark=placed))
+    assert not tun.deep_held(_machine(held))
+    assert not tun.deep_held(_machine(held, mark={}))
+    # The word is not kept in the firewall hold's own key: every older copy
+    # of Mirage removes that key, and would take the word and leave the
+    # filters.
+    assert not tun.deep_held(_machine(dict(held, Deep='1')))
+    assert not hold.MARK_KEY.startswith(tun.KILL_KEY)
+    state = tun.lock_state(_machine(held, rules=rules, mark=placed, profiles={
+        'Public': {'EnableFirewall': 0},
+        'Private': {'EnableFirewall': 1, 'DefaultOutboundAction': 0}}),
+        carriers=[mirage])
+    assert state == {'on': True, 'problems': [], 'leaks': '', 'leakCount': 0,
+                     'deep': True}, state
+    # "Being placed" is what a script that died halfway leaves. Nobody asked
+    # Windows whether they are there, so it is not read as holding: the
+    # rules' programs are named as before.
+    begun = {'Deep': 'placing'}
+    assert tun.deep_mark(_machine(held, mark=begun)) == 'placing'
+    assert not tun.deep_held(_machine(held, mark=begun))
+    state = tun.lock_state(_machine(held, rules=rules, mark=begun),
+                           carriers=[mirage])
+    assert state['deep'] is False and state['leakCount'] == 4
+    # But either word, with or without the firewall hold's key, is a hold
+    # as far as lifting goes: an older copy that lifted "the firewall hold"
+    # left the filters, and this is how they are found and taken away.
+    assert tun.firewall_held(_machine(None, mark=placed))
+    assert tun.firewall_held(_machine(None, mark=begun))
+    assert tun.firewall_held(_machine({}))
+    assert not tun.firewall_held(_machine(None))
+    assert not tun.firewall_held(_machine(None, mark={}))
+    # A hold placed for another copy of Mirage is still a problem: these
+    # filters let out the programs they were placed for, like the rules.
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        mine, other = os.path.join(d, 'Mirage.exe'), os.path.join(d, 'python.exe')
+        for p in (mine, other):
+            open(p, 'w').close()
+        state = tun.lock_state(_machine({'Lock': '1', 'Programs': mine},
+                                        mark=placed), carriers=[mine, other])
+        assert state['deep'] and len(state['problems']) == 1
+        assert 'python.exe' in state['problems'][0]
+    # The word means nothing without the lock: the kill switch's own hold
+    # has it too, and that is not this row's to describe.
+    assert tun.lock_state(_machine({}, mark=placed), carriers=[])['deep'] is False
+
+
+def _calls(text, name):
+    """The lines of a script that call `name`: not its definition, and not
+    the comments that speak of it."""
+    out = []
+    for line in text.splitlines():
+        bare = line.strip()
+        if re.search(r'(?<![\w-])' + name + r'\b', bare) \
+                and not bare.startswith(('#', 'function ')):
+            out.append(bare)
+    return out
+
+
+def test_the_hold_below_the_firewall_goes_with_the_firewalls():
+    k, w = tun.KILL_PS, tun.WRAPPER
+    assert k.startswith(hold.HOLD_PS), 'its functions come first'
+    block = k[k.index('function Block-MirageOutbound'):
+              k.index('function Unblock-MirageOutbound')]
+    unblock = k[k.index('function Unblock-MirageOutbound'):]
+
+    # Asked for by whoever blocks, and placed after the firewall's own hold
+    # is whole - so there is never a moment with these filters and no key.
+    undone = block.index('} catch {', block.index('New-Item -Path'))
+    mark = block.index("if (Set-MirageHoldMark 'placing') {")
+    place = block.index('Set-MirageDeepHold $Deep')
+    assert undone < mark < place
+    # The word of it is written first, and placing waits on its being
+    # there to read: filters with no word of them are filters nothing
+    # would ever lift.
+    assert 'no word of it could be kept' in block[place:]
+    assert "function Set-MirageHoldMark" in k
+    assert "return ((Get-MirageHoldMark) -eq $Value)" in k
+    # "Placed" is written only after Windows was asked and said they are
+    # there. Until then the word is "placing", which nobody reads as held.
+    asked = block.index('$there = Test-MirageDeepHold', place)
+    sure = block.index("[void](Set-MirageHoldMark '1')")
+    assert place < asked < block.index(
+        'if ($there -eq $true -and -not $deepWhy) {') < sure
+    assert block.count("Set-MirageHoldMark '1'") == 1
+    assert "$deepThere = ((Get-MirageHoldMark) -eq '1')" in block[sure:]
+    # Not there: the word goes. A hold from before still there: its word is
+    # put back as it was. Windows cannot be asked and there was nothing
+    # before: nothing was placed, and a word left behind would be one that
+    # no lifting on such a machine could clear.
+    after = block[sure:]
+    assert after.index('} elseif ($there -eq $false) {') \
+        < after.index('Remove-MirageHoldMark') \
+        < after.index('} elseif ($was) {') \
+        < after.index('[void](Set-MirageHoldMark $was)') \
+        < after.index('} elseif ($null -eq $there) {')
+    assert after.count('Remove-MirageHoldMark') == 2
+    assert block.index('$was = Get-MirageHoldMark') < mark
+    # Why it did not is said, never swallowed - and not as "nothing holds".
+    assert 'could not be placed ($deepWhy), so programs with firewall ' \
+           'rules of their own are not held' in block
+    assert "($said -join '; ')" in block
+    # A block made by the kill switch while the lock is on leaves the lock's
+    # filters alone: its plan has no way through for the adapter.
+    asked = block.index('$asLock = [bool]$Lock')
+    assert asked < block.index('if (-not $Lock -and (Test-MirageLock))')
+    assert 'if ($Deep -and ($asLock -or -not $Lock)) {' in block
+    # With them in place a profile's firewall being off is not a gap.
+    assert block.index('if (-not $deepThere) {') \
+        < block.index("'Windows Firewall is turned off for the '")
+
+    # Lifting takes them away first. If they will not go, nothing else is
+    # touched and the key stays: "held" goes on being what the window says.
+    clear = unblock.index('Clear-MirageDeepHold')
+    assert clear < unblock.index('Set-NetFirewallProfile')
+    assert clear < unblock.index('Remove-Item -LiteralPath $MirageKillKey')
+    refused = unblock[clear:unblock.index('Set-NetFirewallProfile')]
+    assert refused.index('if ($why) {') < refused.index(
+        'return "the hold below Windows Firewall could not be lifted ($why), '
+        'so traffic is still held"') < refused.index('Remove-MirageHoldMark')
+    # On any word of them - placed, or only begun - and before the firewall
+    # hold's own key is even looked for: with that key gone (an older copy
+    # of Mirage lifted its part) the filters are still found and lifted.
+    found = unblock.index('if (Get-MirageHoldMark) {')
+    assert found < clear and found < unblock.index('$key = @($MirageKillKey')
+    assert '$key' not in unblock[:clear]
+    assert "$MirageHoldKey = 'HKLM:\\SOFTWARE\\Mirage\\Hold'" in k
+    assert hold.MARK_KEY == 'SOFTWARE\\Mirage\\Hold'
+    assert (hold.MARK_VALUE, hold.PLACING, hold.PLACED) \
+        == ('Deep', 'placing', '1')
+    # Nothing of the firewall hold's own lifting touches that key.
+    assert 'Remove-Item -LiteralPath $MirageHoldKey' in k
+    assert 'MirageHoldKey' not in unblock and 'MirageHoldKey' not in block
+
+    # Both now answer, so nothing calls either without taking the answer:
+    # a bare call would write it into whatever the script is printing.
+    for text in (k, w, tun.LOCK_ON, tun.LIFT):
+        for name in ('Unblock-MirageOutbound', 'Block-MirageOutbound'):
+            for line in _calls(text, name):
+                assert re.match(r'\$\w+ = ' + name + r'\b', line), line
+    assert len(_calls(k, 'Unblock-MirageOutbound')) == 1     # the undo
+    assert _calls(k, 'Block-MirageOutbound') == []
+    assert _calls(tun.LIFT, 'Unblock-MirageOutbound') == [
+        '$said = Unblock-MirageOutbound']
+
+    # An adapter that came up under filters that would not go carries
+    # nothing: the connection fails with the reason, the hold where it was.
+    up = w.index('$left = Unblock-MirageOutbound')
+    ready = w.index("-Value 'up'")
+    stuck = w[up:ready]
+    assert stuck.index('if ($left) {{') < stuck.index(
+        'Set-Content -LiteralPath $failed -Value $left') < stuck.index('break')
+    # And the kill switch's own block asks for them with its own plan.
+    assert '$deep   = {deep}' in w
+
+    # The plan is hold.py's, for the programs a reconnect needs - with the
+    # way through for the adapter only when it is the lock's.
+    mine = r'C:\Programs\Mirage\Mirage.exe'
+    assert tun.deep_plan([mine]) == hold.text([mine])
+    assert 'through the adapter' not in tun.deep_plan([mine])
+    locked = tun.deep_plan([mine], lock=True)
+    addr = tun.ADDRESS.split('/')[0]
+    assert locked == hold.text([mine], lock=True, adapter=addr)
+    assert f'|eq|v4|{addr}' in locked
+    # No plan is not a reason to fail: the firewall's hold is made alone.
+    many = [rf'C:\x\p{n}.exe' for n in range(hold.MAX_PROGRAMS + 1)]
+    assert tun.deep_plan(many) == '' and tun.deep_plan(['a\tb.exe']) == ''
 
 
 def test_explain():

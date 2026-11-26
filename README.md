@@ -80,14 +80,21 @@ Mirage keeps account data and settings in `%LOCALAPPDATA%\Mirage`. You can move 
 
 **Proxy setting or Tunnel?** In **Settings**, *How Windows is routed* has two answers. **Proxy setting** reaches browsers and most apps, but a program that ignores the Windows proxy (many games, command-line tools, some messengers) goes around it, and so does all UDP, including a browser's WebRTC, which can show a website your real address. Choose **Tunnel (TUN)** when you need everything on the machine to go through the connection.
 
-**Kill switch.** *Block internet if the connection drops* is on by default. If the connection drops, nothing goes out on your normal line until you reconnect or press **Disconnect**. In Tunnel mode, if the tunnel program itself stops (a crash, or an antivirus removing `sing-box.exe`), Windows Firewall takes over and blocks the internet for everything except Mirage, until Mirage reconnects, you press **Disconnect**, or Mirage is opened again. Lifting that block needs administrator approval (one UAC prompt).
+**Kill switch.** *Block internet if the connection drops* is on by default. If the connection drops, nothing goes out on your normal line until you reconnect or press **Disconnect**. In Tunnel mode, if the tunnel program itself stops (a crash, or an antivirus removing `sing-box.exe`), Windows takes over and blocks the internet for everything except Mirage (held the same way as the lock, below), until Mirage reconnects, you press **Disconnect**, or Mirage is opened again. Lifting that block needs administrator approval (one UAC prompt).
 
-**Internet only through Mirage (the lock).** Off by default; it is in **Settings**, under the kill switch. The kill switch acts when a connection drops. The lock is for everything else: with it on, Windows Firewall keeps this PC offline whenever Mirage is not connected. That covers the time from Windows starting until you connect, the time after **Disconnect**, and after Mirage is quit or crashes. Opening Mirage does not lift it. There are two ways out: connect, or turn the lock off. Turning it on or off needs administrator approval (one UAC prompt each time), and turning it off puts your firewall settings back as they were.
+**Internet only through Mirage (the lock).** Off by default; it is in **Settings**, under the kill switch. The kill switch acts when a connection drops. The lock is for everything else: with it on, this PC is kept offline whenever Mirage is not connected. That covers the time from Windows starting until you connect, the time after **Disconnect**, and after Mirage is quit or crashes. Opening Mirage does not lift it. There are two ways out: connect, or turn the lock off. Turning it on or off needs administrator approval (one UAC prompt each time), and turning it off puts your firewall settings back as they were.
+
+How it is held: in two layers, both placed with the one administrator approval, and both still there after a restart.
+
+1. Windows Firewall is set to block outgoing connections by default, with rules that let Mirage out.
+2. Under it, Mirage adds filters of its own to Windows (in the Windows Filtering Platform, which Windows Firewall is itself built on). They block every outgoing connection except Mirage's own programs, the local network, this PC talking to itself and, while connected, whatever leaves through Mirage's adapter.
+
+The second layer is what holds a program that has its own *allow* rule in Windows Firewall. Windows Firewall asks its default only when no rule matches, so by itself it lets those programs straight out: Store apps get such rules from Windows, and a PC run with a firewall manager on a list of allowed programs has one for almost everything. Mirage's filters are asked first and do not look at those rules. Whatever they let through, Windows Firewall still judges as before.
 
 What the lock does not do:
 
-- It does not hold a program that has its own *allow* rule in Windows Firewall. Windows asks a profile's default only when no rule matches, so those programs reach the internet directly, lock or no lock. Store apps get such rules from Windows by themselves, and a PC run with a firewall manager on a list of allowed programs has one for almost everything. Mirage reads the rules and names the programs it found, beside the switch and wherever it says the lock is on.
-- If Windows Firewall is turned off for a network profile, nothing is held on that profile. Mirage says so in the same places.
+- The second layer may not take. Windows can refuse the filters, and placing them needs Windows PowerShell to compile a small piece of code, which some locked-down PCs do not allow. The lock is then Windows Firewall alone, and Mirage says so: when you turn the lock on, and beside the switch and wherever it says the lock is on, with the names of the programs whose own allow rules are letting them out. In that state a network profile whose firewall is turned off holds nothing, and Mirage says that in the same places.
+- It holds connections made by programs on this PC. Traffic that Windows only passes along for something else is outside it: a virtual machine or WSL 2 sharing this PC's connection, or devices on a Windows mobile hotspot. Incoming connections are left to your firewall as before.
 - While the lock is on and Mirage is not connected, nothing on the PC can look up a name, Mirage included. Connecting to pinned servers (dialled by address) works; signing in to a provider, **Update servers** and **Check** for a new version work once you are connected, or with the lock off.
 - Mirage itself and the tunnel programs beside it are let out, so that Mirage can connect; the local network (printers, shares) stays reachable.
 - With *How Windows is routed* set to **Proxy setting**, only programs that use the Windows proxy get out while connected; everything else stays blocked rather than going around.
@@ -104,7 +111,28 @@ Open **Settings → About this copy** and click **Check**. Mirage asks GitHub fo
 
 ### If the internet stays blocked after Mirage is gone
 
-Opening Mirage again lifts the kill switch's firewall block. It does not lift the lock (*Internet only through Mirage*): for that, turn the lock off in **Settings**, and do it before removing Mirage. If Mirage is no longer on this computer, lift either one by hand: open PowerShell **as administrator** and run
+Opening Mirage again lifts the kill switch's firewall block. It does not lift the lock (*Internet only through Mirage*): for that, turn the lock off in **Settings**, and do it before removing Mirage. If Mirage is no longer on this computer, lift either one by hand: open PowerShell **as administrator** and run the two blocks below. The first removes Mirage's own filters and says how many it found (none is fine); if one cannot be removed it stops and says so, which usually means this PowerShell is not running as administrator. The second puts Windows Firewall back.
+
+```powershell
+$wfp = Add-Type -PassThru -Namespace MirageManual -Name Wfp -MemberDefinition @'
+[DllImport("fwpuclnt.dll")] public static extern uint FwpmEngineOpen0(IntPtr server, uint authn, IntPtr identity, IntPtr session, out IntPtr engine);
+[DllImport("fwpuclnt.dll")] public static extern uint FwpmFilterDeleteByKey0(IntPtr engine, ref Guid key);
+[DllImport("fwpuclnt.dll")] public static extern uint FwpmEngineClose0(IntPtr engine);
+'@
+$engine = [IntPtr]::Zero
+if ($wfp::FwpmEngineOpen0([IntPtr]::Zero, [uint32]::MaxValue, [IntPtr]::Zero, [IntPtr]::Zero, [ref]$engine) -ne 0) { throw 'Could not open the Windows filtering engine.' }
+$removed = 0
+$stuck = 0
+foreach ($i in 0..63) {
+    [Guid]$key = '6d0a1c5e-3b7f-4e52-b0{0:x2}-4d6972616765' -f $i
+    $code = $wfp::FwpmFilterDeleteByKey0($engine, [ref]$key)
+    if ($code -eq 0) { $removed++ } elseif ($code -ne 2150760451 -and $code -ne 2150760456) { $stuck++ }
+}
+[void]$wfp::FwpmEngineClose0($engine)
+if ($stuck) { throw "$stuck of Mirage's filters could not be removed. Is this PowerShell running as administrator?" }
+Remove-Item -LiteralPath 'HKLM:\SOFTWARE\Mirage\Hold' -Recurse -ErrorAction SilentlyContinue
+"Removed $removed of Mirage's filters."
+```
 
 ```powershell
 Set-NetFirewallProfile -Profile Domain,Private,Public -DefaultOutboundAction NotConfigured

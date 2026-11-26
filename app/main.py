@@ -611,12 +611,13 @@ class Api:
     def _emit(self, name, payload=None):
         if not self._window:
             return
-        if name == 'Connected' and self._exit_warning \
-                and isinstance(payload, dict):
+        if name == 'Connected' and isinstance(payload, dict):
             # Every Connected, not only the first: the status is pushed
             # again when the independent check answers, and the warning
             # must not vanish with it.
-            payload = dict(payload, exitWarning=self._exit_warning)
+            warn = self._exit_warning or self._held_while_connected()
+            if warn:
+                payload = dict(payload, exitWarning=warn)
         try:
             self._window.evaluate_js(
                 f'window.on{name}({json.dumps(payload or {}, ensure_ascii=False)})')
@@ -1250,7 +1251,41 @@ class Api:
         try:
             return tun.lock_state()
         except Exception:
-            return {'on': False, 'problems': [], 'leaks': '', 'leakCount': 0}
+            return {'on': False, 'problems': [], 'leaks': '', 'leakCount': 0,
+                    'deep': False}
+
+    def _held_while_connected(self):
+        """A connection that came up over the kill switch's hold and could
+        not lift it (the proxy setting carries traffic; the hold is lifted
+        by a prompt that was refused, or by Windows, which would not): what
+        uses the Windows proxy works and nothing else does. Said with the
+        connection rather than left to be found out. '' otherwise - the
+        lock's hold is meant to stay, and is not this."""
+        try:
+            t = self._engine.tun
+            if not t.held_by_kill_switch():
+                return ''
+            said = t.release_said
+            why = (said[:1].upper() + said[1:] + '.' if said else
+                   'The block the kill switch left was not lifted.')
+            return (why + ' Programs that do not use the Windows proxy stay '
+                    'blocked until it is: Disconnect asks again.')
+        except Exception:
+            return ''
+
+    def _still_held(self):
+        """Why a hold that was just told to go is still there, when the
+        lifting ran and Windows would not take its filters away - or ''.
+        Without this the page would say "disconnected" over a machine that
+        cannot get out."""
+        try:
+            t = self._engine.tun
+            said = t.release_said
+            if said and t.held_by_kill_switch():
+                return said[:1].upper() + said[1:] + '.'
+        except Exception:
+            pass
+        return ''
 
     def setLockdown(self, on):
         """"Internet only through Mirage": Windows Firewall holds everything
@@ -4014,6 +4049,11 @@ class Api:
             self._engine.disconnect()
         except Exception as e:
             return {'ok': False, 'error': str(e)}
+        held = self._still_held()
+        if held:
+            # Still holding, and said as that: the page keeps "held" up and
+            # shows the reason under it.
+            return {'ok': False, 'error': held, 'held': True}
         self._holding = False
         self._retray('off')
         # Straight away rather than on the next tick: the address just

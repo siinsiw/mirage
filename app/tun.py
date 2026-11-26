@@ -68,6 +68,7 @@ import subprocess
 import sys
 import time
 
+import hold
 import paths
 from sweep import CREATE_NO_WINDOW, _ps_array, _ps_string, discard, elevated
 
@@ -430,8 +431,14 @@ def build_config(port, keep=(), own=(), carriers=(), log_path=None,
 #   that somebody has already allowed by name - Store apps (Windows makes
 #   their rules itself), parts of Windows, and on a machine kept on a list
 #   of allowed programs, every program on the list. A block rule would beat
-#   those, but a block rule cannot say "except Mirage"; holding them takes
-#   filters below the firewall's own, which is not what this is.
+#   those, but a block rule cannot say "except Mirage". Holding them takes
+#   filters below the firewall's own, and that is hold.py: every block made
+#   here asks for those too (-Deep), and the word that they are in place is
+#   kept in a key of their own (hold.MARK_KEY) - not in this hold's, which
+#   every older copy of Mirage removes when it lifts. Where they could not
+#   be placed - a PowerShell that may not compile, a machine that refuses
+#   them - this hold is all there is, and what it leaves out is said as
+#   before.
 #
 #   That the hold is the lock's is one more value, `Lock`, in the same key -
 #   so the lock cannot be on with nothing held: the key is made by the block
@@ -446,7 +453,7 @@ LEGACY_KILL_GROUP = 'Relay kill switch'
 LEGACY_KILL_KEY = r'SOFTWARE\Relay\KillSwitch'
 LOCK_VALUE = 'Lock'
 LOCK_PROGRAMS = 'Programs'
-KILL_PS = r'''
+KILL_PS = hold.HOLD_PS + r'''
 $MirageKillGroup = 'Mirage kill switch'
 $MirageKillKey = 'HKLM:\SOFTWARE\Mirage\KillSwitch'
 $LegacyKillGroup = 'Relay kill switch'
@@ -474,10 +481,13 @@ function Remove-LegacyKillKey {
 }
 
 function Block-MirageOutbound {
-    param([string[]] $Programs, [switch] $Lock)
+    param([string[]] $Programs, [switch] $Lock, [string] $Deep)
     # A block made while the lock is on is the lock's block, whoever asks for
     # it: made without the adapter's rule, the next connection would come up
-    # under a hold that lets nothing of it through.
+    # under a hold that lets nothing of it through. The hold below the
+    # firewall is then left exactly as the lock placed it: the plan in $Deep
+    # is somebody else's, with no way through for the adapter.
+    $asLock = [bool]$Lock
     if (-not $Lock -and (Test-MirageLock)) { $Lock = $true }
     try {
         $profiles = @(Get-NetFirewallProfile -PolicyStore PersistentStore -ErrorAction Stop)
@@ -543,17 +553,81 @@ function Block-MirageOutbound {
         # held while it goes out on the bare line. So everything this did is
         # undone - profiles put back, rules and key removed - and the failure
         # is said as what it is.
-        Unblock-MirageOutbound
+        $left = Unblock-MirageOutbound
+        if ($left) { return "Windows Firewall would not hold traffic ($why). $left" }
         return "Windows Firewall would not hold traffic ($why), so nothing is holding it"
     }
-    $off = @($profiles | Where-Object { -not $_.Enabled } | ForEach-Object { [string]$_.Name })
-    if ($off.Count) {
-        return ('Windows Firewall is turned off for the ' + ($off -join ', ') + ' profile, so traffic is not held there')
+    # And under it, the hold that the firewall's own rules cannot open
+    # (hold.py). Its word is 'placing' from before anything is asked of
+    # Windows - filters with no word of them could not be found again - and
+    # '1' only once Windows has been asked and they are there: a script that
+    # dies in between leaves a word that lifting acts on and nobody reads
+    # as "held".
+    $deepWhy = $null
+    if ($Deep -and ($asLock -or -not $Lock)) {
+        $was = Get-MirageHoldMark
+        if (Set-MirageHoldMark 'placing') {
+            $deepWhy = Set-MirageDeepHold $Deep
+        } else {
+            # Nothing is placed that could not be found again.
+            $deepWhy = 'no word of it could be kept'
+        }
+        # Asked, not assumed: $true, $false, or nothing when Windows cannot
+        # be asked at all.
+        $there = Test-MirageDeepHold
+        if ($there -eq $true -and -not $deepWhy) {
+            [void](Set-MirageHoldMark '1')
+        } elseif ($there -eq $false) {
+            Remove-MirageHoldMark
+        } elseif ($was) {
+            # Not placed, with a hold from before still there, or no way to
+            # ask: its word is put back as it was.
+            [void](Set-MirageHoldMark $was)
+        } elseif ($null -eq $there) {
+            # Windows cannot be asked and there was nothing before. What
+            # cannot be compiled placed nothing, and a word left here would
+            # be one no lifting on this machine could ever clear.
+            Remove-MirageHoldMark
+        }
+        if (-not $deepWhy -and $there -ne $true) {
+            $deepWhy = 'Windows took the filters and they cannot be found'
+        }
     }
+    $deepThere = ((Get-MirageHoldMark) -eq '1')
+    $said = @()
+    if (-not $deepThere) {
+        # With the deeper hold in place a profile's firewall being off
+        # changes nothing: those filters do not belong to it.
+        $off = @($profiles | Where-Object { -not $_.Enabled } | ForEach-Object { [string]$_.Name })
+        if ($off.Count) {
+            $said += ('Windows Firewall is turned off for the ' + ($off -join ', ') + ' profile, so traffic is not held there')
+        }
+    }
+    if ($deepWhy -and $deepThere) {
+        $said += "the hold below Windows Firewall could not be placed again ($deepWhy), so the one from before is still what holds"
+    } elseif ($deepWhy) {
+        $said += "the hold below Windows Firewall could not be placed ($deepWhy), so programs with firewall rules of their own are not held"
+    }
+    if ($said.Count) { return ($said -join '; ') }
     return $null
 }
 
 function Unblock-MirageOutbound {
+    # Answers with nothing once nothing is held, and with the reason when
+    # something still is.
+    # The hold below the firewall goes first, on any word of it - placed, or
+    # only begun - and whether or not a key of the firewall's own hold is
+    # left (an older copy of Mirage removes that one and knows nothing of
+    # this). If it will not go, nothing else does: its word stays, so the
+    # window goes on saying "held" - which is true - instead of
+    # "disconnected" over a machine that cannot get out.
+    if (Get-MirageHoldMark) {
+        $why = Clear-MirageDeepHold
+        if ($why) {
+            return "the hold below Windows Firewall could not be lifted ($why), so traffic is still held"
+        }
+        Remove-MirageHoldMark
+    }
     # This app's key first; the old Relay's when that is all there is.
     $key = @($MirageKillKey, $LegacyKillKey) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
     if ($key) {
@@ -619,6 +693,7 @@ $holdf  = {holdf}
 $held   = {held}
 $watchf = {watchf}
 $allow  = {allow}
+$deep   = {deep}
 $config = {config}
 
 Remove-Item -LiteralPath $done -Force -ErrorAction SilentlyContinue
@@ -762,7 +837,13 @@ while (-not $box.HasExited) {{
             # hold is never let go here: it stays, and passes this adapter's
             # traffic by its address.
             if (-not (Test-MirageLock)) {{
-                Unblock-MirageOutbound
+                $left = Unblock-MirageOutbound
+                if ($left) {{
+                    # Up, and nothing can use it. Said as the failure it is,
+                    # with the hold where it was.
+                    Set-Content -LiteralPath $failed -Value $left -Encoding utf8
+                    break
+                }}
             }}
             Set-Content -LiteralPath $ready -Value 'up' -Encoding ascii
         }} elseif ((Get-Date) -gt $deadline) {{
@@ -786,7 +867,7 @@ if ($box.HasExited) {{
         if (Test-MirageLock) {{
             $why += '; nothing reaches the internet until Mirage reconnects or the lock is turned off'
         }} elseif ($up -and (Test-Path -LiteralPath $holdf)) {{
-            $fw = Block-MirageOutbound $allow
+            $fw = Block-MirageOutbound -Programs $allow -Deep $deep
             if ($fw) {{
                 $why += "; $fw"
             }} else {{
@@ -815,7 +896,16 @@ Set-Content -LiteralPath $done -Value 'done' -Encoding ascii
 # block said goes to a file, because elevation leaves no pipe to say it
 # down: 'ok', or the reason it is not holding.
 LOCK_ON = r'''
-$said = Block-MirageOutbound -Programs {allow} -Lock
+$said = Block-MirageOutbound -Programs {allow} -Lock -Deep {deep}
+if (-not $said) {{ $said = 'ok' }}
+Set-Content -LiteralPath {said} -Value $said -Encoding utf8
+'''
+
+# Lifting a hold - the lock's when it is turned off, the kill switch's when
+# it is let go (Tun.set_lock, Tun.release_firewall). The same file, for the
+# same reason: 'ok', or why something is still held.
+LIFT = r'''
+$said = Unblock-MirageOutbound
 if (-not $said) {{ $said = 'ok' }}
 Set-Content -LiteralPath {said} -Value $said -Encoding utf8
 '''
@@ -847,23 +937,33 @@ def carriers_of_a_reconnect():
     return out
 
 
-def firewall_held():
+def deep_plan(programs, lock=False):
+    """The hold below Windows Firewall (hold.py) as the text handed to the
+    elevated side, for a block that lets `programs` out - or '' when there
+    is no saying it (too many programs, a path it cannot name), and the
+    block is then the firewall's own alone. Never a reason not to connect."""
+    try:
+        return hold.text(programs, lock=lock,
+                         adapter=ADDRESS.split('/')[0] if lock else None)
+    except (ValueError, KeyError, TypeError):
+        return ''
+
+
+def firewall_held(values_of=None):
     """Whether a firewall hold from KILL_PS is in place. Read from the key
     only an administrator can write, so this needs no elevation to ask. The
     old Relay's key counts too: a hold it left is still a hold, and this app
-    is what lifts it."""
-    if os.name != 'nt':
-        return False
-    import winreg
+    is what lifts it.
+
+    And so does a word of the filters below the firewall with no key beside
+    it (deep_mark): an older copy of Mirage lifted the firewall's part and
+    left those, or a script died while placing them. The machine may be
+    held, and lifting is what finds out."""
+    values_of = values_of or _hklm
     for path in (KILL_KEY, LEGACY_KILL_KEY):
-        try:
-            key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path, 0,
-                                 winreg.KEY_READ | winreg.KEY_WOW64_64KEY)
-            winreg.CloseKey(key)
+        if values_of(path) is not None:
             return True
-        except OSError:
-            continue
-    return False
+    return bool(deep_mark(values_of))
 
 
 def _hklm(path):
@@ -900,6 +1000,24 @@ def lock_on(values_of=_hklm):
     whatever undoes it."""
     got = values_of(KILL_KEY) or {}
     return str(got.get(LOCK_VALUE) or '') == '1'
+
+
+def deep_mark(values_of=_hklm):
+    """The word of the filters below Windows Firewall (hold.py), from the
+    key the block keeps it in: '' for none, hold.PLACING from before they
+    are asked of Windows, hold.PLACED once they are there. Windows itself
+    cannot be asked from an unelevated window - its record of filters is
+    closed to one."""
+    got = values_of(hold.MARK_KEY) or {}
+    return str(got.get(hold.MARK_VALUE) or '')
+
+
+def deep_held(values_of=_hklm):
+    """Whether those filters are under the hold: only on the word the block
+    writes after asking Windows whether they are there. "Being placed" is
+    not that - a script that died while placing left it - and is read as
+    not held."""
+    return deep_mark(values_of) == hold.PLACED
 
 
 def lock_programs(values_of=_hklm):
@@ -1048,19 +1166,24 @@ def lock_state(values_of=_hklm, rules=None, carriers=None):
       problems  sentences for what keeps a lock that is on from holding as
                 placed: the firewall off or set back to Allow on a profile,
                 or a hold placed for another copy of Mirage
-      leaks     a sentence for what this kind of hold never holds on this
-                machine - programs with allow rules of their own - or ''.
-                Said whether the lock is on or not, so it is known before
-                the lock is trusted with anything.
+      leaks     a sentence for what a lock that is on is not holding on
+                this machine - programs with allow rules of their own - or
+                ''.
       leakCount how many programs that is, Store apps apart
+      deep      the filters below Windows Firewall are under the hold
+                (hold.py). They hold what the firewall's own rules let out
+                and do not care whether a profile's firewall is on - so with
+                them in place neither of those is a problem or a leak, and
+                neither is said.
 
     Never "holding" on the strength of a setting: with either list
     non-empty the window has to say so wherever it says the lock is on.
     """
     on = lock_on(values_of)
+    deep = on and deep_held(values_of)
     problems = []
     if on:
-        for name, what in profile_gaps(values_of):
+        for name, what in ([] if deep else profile_gaps(values_of)):
             problems.append(
                 f'Windows Firewall is turned off for the {name} profile, so '
                 'nothing is held there.' if what == 'off' else
@@ -1073,7 +1196,11 @@ def lock_state(values_of=_hklm, rules=None, carriers=None):
                 'not let ' + _listed([os.path.basename(p) for p in stale[:3]])
                 + ' out - so this copy may not be able to connect. Turn the '
                 'lock off and on again.')
-    found = lock_leaks(rules, carriers, values_of)
+    # Only of a lock that is on without them: before it is turned on there
+    # is no telling whether the deeper filters will take, and a list of
+    # programs it "would not hold" would be wrong on every machine they do.
+    found = (lock_leaks(rules, carriers, values_of) if on and not deep
+             else {'programs': [], 'packaged': 0})
     names, packaged = found['programs'], found['packaged']
     said = ''
     if names or packaged:
@@ -1089,7 +1216,7 @@ def lock_state(values_of=_hklm, rules=None, carriers=None):
                 'rules of their own in Windows Firewall, which this lock '
                 'does not override - they reach the internet directly.')
     return {'on': on, 'problems': problems, 'leaks': said,
-            'leakCount': len(names)}
+            'leakCount': len(names), 'deep': deep}
 
 
 def explain(error):
@@ -1117,6 +1244,8 @@ class Tun:
         # it is the one that knows a dead process from a held handle.
         self.alive = alive
         self.dir = os.path.join(paths.STATE_DIR, 'tun')
+        # What the last lifting said when it left something held (_lift).
+        self.release_said = ''
 
     def _path(self, name):
         return os.path.join(self.dir, name)
@@ -1258,6 +1387,7 @@ class Tun:
         wrapper = KILL_PS + WRAPPER.format(
             exe=_ps_string(exe),
             allow=_ps_list(carriers_of_a_reconnect()),
+            deep=_ps_string(deep_plan(carriers_of_a_reconnect())),
             ui=int(os.getpid()),
             out=_ps_string(self._path('sing-box.out')),
             err=_ps_string(self._path('sing-box.err')),
@@ -1435,8 +1565,23 @@ class Tun:
             return True
         if lock_on() and not force:
             return False
-        self._elevated_and_wait('\nUnblock-MirageOutbound\n', 'release')
+        self._lift('release')
         return not firewall_held()
+
+    def _lift(self, stem):
+        """Run the lifting elevated and wait. What it said when something
+        is still held - the hold below the firewall would not go - or ''.
+        Kept in release_said too, for whoever asked through
+        release_firewall and has only a yes or no back."""
+        os.makedirs(self.dir, exist_ok=True)
+        name = stem + '.said'
+        self._remove(name)
+        self._elevated_and_wait(
+            LIFT.format(said=_ps_string(self._path(name))), stem)
+        said = self._read(name)
+        self._remove(name)
+        self.release_said = '' if said in ('ok', '') else said
+        return self.release_said
 
     def set_lock(self, on, programs=None):
         """Turn "internet only through Mirage" on or off. (ok, said).
@@ -1457,10 +1602,14 @@ class Tun:
         nothing changed and said says so.
         """
         if not on:
+            said = ''
             if firewall_held():
-                self._elevated_and_wait('\nUnblock-MirageOutbound\n', 'unlock')
+                said = self._lift('unlock')
             if firewall_held():
-                return False, ('Windows was not given administrator approval, '
+                # Run and refused by Windows is not the same news as never
+                # having been let run.
+                return False, (said[:1].upper() + said[1:] + '.' if said else
+                               'Windows was not given administrator approval, '
                                'so the lock is still on.')
             return True, ''
         os.makedirs(self.dir, exist_ok=True)
@@ -1468,6 +1617,7 @@ class Tun:
         allow = carriers_of_a_reconnect() if programs is None else programs
         self._elevated_and_wait(LOCK_ON.format(
             allow=_ps_list(allow),
+            deep=_ps_string(deep_plan(allow, lock=True)),
             said=_ps_string(self._path('lock.said'))), 'lock')
         said = self._read('lock.said')
         self._remove('lock.said')
@@ -1475,6 +1625,12 @@ class Tun:
             return False, (said if said and said != 'ok' else
                            'Windows was not given administrator approval, so '
                            'the lock was not placed.')
+        if not said:
+            # On, and the script that placed it never said how it went: it
+            # was stopped partway. Not "placed, with nothing to say".
+            return True, ('Windows did not finish placing the lock, so it '
+                          'may not be holding everything. Turn it off and on '
+                          'again.')
         return True, ('' if said == 'ok' else said)
 
     def tidy(self):

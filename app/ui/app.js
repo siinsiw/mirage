@@ -2077,6 +2077,12 @@ async function onAct() {
   if (state.mode === 'on') {
     setStatus('Disconnecting', 'off', 'Putting Windows back', '');
     const r = await window.pywebview.api.disconnect();
+    if (r && r.held) {
+      // The connection is down and a hold that would not come off is still
+      // there: said as that, with the button that asks again.
+      showBlocked(r.error || 'The block could not be lifted.');
+      return;
+    }
     window.onDisconnected(r && r.session);
     return;
   }
