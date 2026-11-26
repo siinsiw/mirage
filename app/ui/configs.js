@@ -514,8 +514,13 @@
     }
     const id = live.on ? (live.using || live.current) : view.list.selected;
     const c = id && id !== 'auto' ? find(id) : null;
-    const word = { off: 'Disconnected', busy: 'Connecting', on: 'Connected', held: 'Blocked' }[hs]
-      || ($('status').textContent || 'Not connected');
+    // The lock at rest ("Internet only through Mirage", app.js showLocked):
+    // nothing connected, and off the internet on purpose - said here too,
+    // not only on Mirage's page behind this one.
+    const rest = hs === 'off' && state.lockedOut;
+    const word = rest ? 'Locked'
+      : ({ off: 'Disconnected', busy: 'Connecting', on: 'Connected', held: 'Blocked' }[hs]
+        || ($('status').textContent || 'Not connected'));
     $('cfgState').textContent = word;
     $('cfgClock').textContent = hs === 'on' && state.since
       ? clockText(Date.now() / 1000 - state.since) : '00:00:00';
@@ -551,8 +556,12 @@
     // Busy with a connect that is not this section's: wait for it.
     go.disabled = (hs === 'off' && ((!c && !members.length) || state.mode === 'busy'));
     const provider = !live.on && (state.mode === 'on' || (state.mode === 'busy' && !view.mine));
-    $('cfgNote').textContent = hs === 'held'
-      ? 'The connection dropped and the kill switch is holding: nothing leaves on your normal line. Disconnect to use it again, or pick a config to reconnect.'
+    $('cfgNote').textContent = rest
+      ? 'Internet is off: “Internet only through Mirage” is on. Connect, or turn the lock off in Mirage’s Settings → Connection.'
+      : hs === 'held'
+      ? (lockOn()
+        ? 'The connection dropped. “Internet only through Mirage” is on, so nothing leaves until you reconnect or turn the lock off in Mirage’s Settings → Connection.'
+        : 'The connection dropped and the kill switch is holding: nothing leaves on your normal line. Disconnect to use it again, or pick a config to reconnect.')
       : provider
         ? 'Mirage is connected through a provider. Connecting here takes over from it.'
         : (hs === 'fail' ? ($('hint').textContent || '') : '');

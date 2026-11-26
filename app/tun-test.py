@@ -170,7 +170,10 @@ def test_the_firewall_hold_puts_back_what_it_found():
            '-DefaultOutboundAction Block' in k
     assert '-Action Allow -Program $prog' in k
     assert "'192.168.0.0/16'" in k
-    assert k.count('-RemotePort 53') == 2
+    # Two for the kill switch's hold and two for the lock's, which leave the
+    # adapter's address out (see the lock's test below).
+    assert k.count('-RemotePort 53') == 4
+    assert k.count('-RemotePort 53 -ErrorAction Stop') == 2
     # Put back: only a value the firewall knows, else NotConfigured, and
     # the rules go by their group.
     # A block that fails halfway is undone, key and all: the key is what
@@ -205,6 +208,278 @@ def test_the_firewall_hold_puts_back_what_it_found():
     # The programs it lets out are this app and what carries a reconnect.
     allowed = [os.path.normcase(p) for p in tun.carriers_of_a_reconnect()]
     assert os.path.normcase(os.path.normpath(sys.executable)) in allowed
+
+
+def _in_any(addr, ranges):
+    """Whether an address falls in a list of firewall ranges or subnets."""
+    a = ipaddress.ip_address(addr)
+    for r in ranges:
+        if '-' in r:
+            lo, hi = (ipaddress.ip_address(x) for x in r.split('-'))
+            if lo.version == a.version and lo <= a <= hi:
+                return True
+        elif a in ipaddress.ip_network(r):
+            return True
+    return False
+
+
+def test_the_lock_is_the_hold_kept_in_place():
+    k, w = tun.KILL_PS, tun.WRAPPER
+    block = k[k.index('function Block-MirageOutbound'):
+              k.index('function Unblock-MirageOutbound')]
+    unblock = k[k.index('function Unblock-MirageOutbound'):]
+    # The same block, asked for as the lock's - and a block made while the
+    # lock is on is the lock's whoever asks, before anything else is done.
+    assert 'param([string[]] $Programs, [switch] $Lock)' in block
+    assert block.index('if (-not $Lock -and (Test-MirageLock)) '
+                       '{ $Lock = $true }') < block.index('try {')
+    # "Locked" is one value in the hold's own key, written last: after the
+    # profiles are blocking, so it is never there with nothing held, and the
+    # key - made by the block - goes with whatever undoes it.
+    said = block.index("-Name Lock -Value '1'")
+    assert said > block.index('-DefaultOutboundAction Block')
+    assert said < block.index('} catch {', block.index('New-Item -Path'))
+    assert '$MirageKillKey -Name Lock' in block.replace('-LiteralPath ', '')
+    assert "[string]$k.Lock -eq '1'" in k
+    assert 'Remove-Item -LiteralPath $MirageKillKey -Recurse' in unblock
+    assert 'Test-MirageLock' not in unblock, 'lifting is lifting'
+    assert tun.LOCK_VALUE == 'Lock' and tun.LOCK_PROGRAMS == 'Programs'
+    assert '-Name Programs' in block
+
+    # The hold is not lifted for a connection: what the adapter carries
+    # passes it by the adapter's own address, which is tun.ADDRESS.
+    addr = tun.ADDRESS.split('/')[0]
+    assert f"$MirageTunAddress = '{addr}'" in k
+    rule = block.index('-Action Allow -LocalAddress $MirageTunAddress')
+    assert rule < block.index('-DefaultOutboundAction Block'), \
+        'in place before the profiles change, not after'
+    # Only where outbound was allowed before: a machine already kept on a
+    # list of allowed programs is not opened to every program by it.
+    assert "[string]$saved.$_ -ne 'Block'" in block
+    assert '-LocalAddress $MirageTunAddress -Profile $open' in block
+    assert block.index('if ($open.Count)') < rule
+
+    # DNS stays blocked everywhere but on the adapter's subnet, so a lookup
+    # into the adapter passes and one to the router does not.
+    assert block.count('-RemotePort 53 -LocalAddress $MirageOffAdapter') == 2
+    listed = k[k.index('$MirageOffAdapter = @(') + len('$MirageOffAdapter = @('):]
+    ranges = [r.strip().strip("'") for r in listed[:listed.index(')')].split(',')]
+    net = ipaddress.ip_network(tun.ADDRESS, strict=False)
+    for inside in net:
+        assert not _in_any(str(inside), ranges), inside
+    for outside in ('192.168.1.5', '10.0.0.7', '172.20.1.1', '100.64.0.9',
+                    '169.254.3.3', '8.8.8.8', '198.17.255.255', '198.18.0.4',
+                    '198.19.0.1', '223.255.255.254', 'fe80::1', 'fd00::5',
+                    '2a01:4f8::1'):
+        assert _in_any(outside, ranges), outside
+
+    # The script that runs the adapter leaves the lock's hold alone: it does
+    # not lift it when the adapter comes up...
+    seen = w.index('if ($seen)')
+    guard = w.index('if (-not (Test-MirageLock)) {{', seen)
+    assert guard < w.index('Unblock-MirageOutbound') < w.index("-Value 'up'")
+    assert w.count('Unblock-MirageOutbound') == 1
+    # ...and does not make it again when the adapter goes: a block that
+    # failed halfway undoes itself, which must not be how a lock comes off.
+    exited = w.index('if ($box.HasExited)')
+    locked = w.index('if (Test-MirageLock) {{', exited)
+    assert locked < w.index('}} elseif ($up -and (Test-Path -LiteralPath $holdf))',
+                            exited) < w.index('Block-MirageOutbound $allow')
+    assert w.count('Block-MirageOutbound') == 1
+    assert 'the lock is turned off' in w[locked:w.index('}} elseif', locked)]
+
+    # Placing it: the block's own words go to a file, and the paths are
+    # quoted like everything else handed to an elevated PowerShell.
+    text = tun.LOCK_ON.format(
+        allow=tun._ps_list([r"C:\Users\O'Brien\Mirage\Mirage.exe"]),
+        said=tun._ps_string(r"C:\Users\O'Brien\state\lock.said"))
+    assert ("Block-MirageOutbound -Programs "
+            r"@('C:\Users\O''Brien\Mirage\Mirage.exe') -Lock") in text
+    assert r"-LiteralPath 'C:\Users\O''Brien\state\lock.said'" in text
+    assert text.count('{') == text.count('}')
+
+
+def _machine(hold=None, profiles=None, rules=()):
+    """A registry to read the lock off: the hold's key, the three profiles
+    and the firewall's rules, as tun._hklm would return them."""
+    profiles = profiles or {}
+
+    def values_of(path):
+        if path == tun.KILL_KEY:
+            return hold
+        if path == tun.FW_RULES[0]:
+            return {str(n): r for n, r in enumerate(rules)}
+        for name, key in tun.FW_PROFILES:
+            if path == tun.FW_POLICY + '\\' + key:
+                return profiles.get(name, {'EnableFirewall': 1,
+                                           'DefaultOutboundAction': 1})
+        return None
+    return values_of
+
+
+def test_the_lock_is_read_off_the_machine():
+    saved = {'Domain': 'NotConfigured', 'Private': 'NotConfigured',
+             'Public': 'NotConfigured'}
+    # No key: nothing held. A key without the value: the kill switch's hold,
+    # which is not the lock. The value: the lock.
+    assert not tun.lock_on(_machine(None))
+    assert not tun.lock_on(_machine(dict(saved)))
+    assert tun.lock_on(_machine(dict(saved, Lock='1')))
+    assert not tun.lock_on(_machine(dict(saved, Lock='0')))
+
+    # Whether it is holding is asked of the profiles, not remembered.
+    assert tun.profile_gaps(_machine()) == []
+    assert tun.profile_gaps(_machine(profiles={
+        'Public': {'EnableFirewall': 0, 'DefaultOutboundAction': 1},
+        'Private': {'EnableFirewall': 1, 'DefaultOutboundAction': 0},
+        'Domain': {'EnableFirewall': 1},
+    })) == [('Domain', 'open'), ('Private', 'open'), ('Public', 'off')]
+
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        mine, other = os.path.join(d, 'Mirage.exe'), os.path.join(d, 'python.exe')
+        for p in (mine, other):
+            open(p, 'w').close()
+        hold = dict(saved, Lock='1', Programs=mine.upper() + '|C:\\gone.exe')
+        # Placed for this copy, whatever the case of the path.
+        assert tun.lock_stale(_machine(hold), [mine]) == []
+        # Another copy is not let out, and a program that is not on disk is
+        # not something to be let out.
+        assert tun.lock_stale(_machine(hold), [mine, other,
+                                               os.path.join(d, 'no.exe')]) \
+            == [other]
+
+        state = tun.lock_state(_machine(hold, profiles={
+            'Public': {'EnableFirewall': 0}}), carriers=[mine, other])
+        assert state['on'] is True
+        assert len(state['problems']) == 2, state['problems']
+        assert 'turned off for the Public profile' in state['problems'][0]
+        assert 'python.exe' in state['problems'][1]
+        # Off, there is nothing wrong with it - there is nothing.
+        off = tun.lock_state(_machine(None, profiles={
+            'Public': {'EnableFirewall': 0}}), carriers=[mine])
+        assert off == {'on': False, 'problems': [], 'leaks': '',
+                       'leakCount': 0}
+
+        # Nothing lets go of the lock's hold but the lock: the next
+        # connection, Disconnect, quitting and Mirage opening again all end
+        # in release_firewall, and it refuses without asking for anything.
+        t = tun.Tun(lambda pid: False)
+        t.dir = d
+        ran = []
+        t._elevated_and_wait = lambda body, stem: ran.append((stem, body))
+        real = tun.firewall_held, tun.lock_on
+        try:
+            tun.firewall_held, tun.lock_on = (lambda: True), (lambda: True)
+            assert t.locked() and not t.held_by_kill_switch()
+            assert t.release_firewall() is False and ran == []
+            assert tun.line_dns_checked() is None
+            # Turning the lock off is the one thing that does.
+            ok, said = t.set_lock(False)
+            assert [stem for stem, _ in ran] == ['unlock']
+            assert 'Unblock-MirageOutbound' in ran[0][1]
+            assert ok is False and 'still on' in said, 'read back, not assumed'
+            # The kill switch's own hold is let go as it always was.
+            tun.lock_on = lambda: False
+            assert t.held_by_kill_switch()
+            t.release_firewall()
+            assert [stem for stem, _ in ran] == ['unlock', 'release']
+
+            # Turning it on: on only if the machine says so afterwards, and
+            # what the firewall said comes back with it.
+            del ran[:]
+            placed = {'on': False}
+            tun.lock_on = lambda: placed['on']
+
+            def refused(body, stem):
+                ran.append(stem)
+            t._elevated_and_wait = refused
+            ok, said = t.set_lock(True, [mine])
+            assert ok is False and 'approval' in said
+
+            def works(body, stem):
+                assert '-Lock' in body and 'Mirage.exe' in body
+                placed['on'] = True
+                with open(os.path.join(d, 'lock.said'), 'w') as f:
+                    f.write('ok')
+            t._elevated_and_wait = works
+            assert t.set_lock(True, [mine]) == (True, '')
+            assert not os.path.exists(os.path.join(d, 'lock.said'))
+
+            def half(body, stem):
+                with open(os.path.join(d, 'lock.said'), 'w') as f:
+                    f.write('Windows Firewall is turned off for the Public '
+                            'profile, so traffic is not held there')
+            t._elevated_and_wait = half
+            ok, said = t.set_lock(True, [mine])
+            assert ok is True and 'Public profile' in said
+
+            def failed(body, stem):
+                placed['on'] = False
+                with open(os.path.join(d, 'lock.said'), 'w') as f:
+                    f.write('Windows Firewall would not hold traffic (x), so '
+                            'nothing is holding it')
+            t._elevated_and_wait = failed
+            ok, said = t.set_lock(True, [mine])
+            assert ok is False and 'nothing is holding it' in said
+            # With nothing held there is nothing to lift, and nothing asked.
+            tun.firewall_held = lambda: False
+            del ran[:]
+            t._elevated_and_wait = lambda body, stem: ran.append(stem)
+            assert t.set_lock(False) == (True, '') and ran == []
+        finally:
+            tun.firewall_held, tun.lock_on = real
+
+
+def test_what_the_lock_does_not_hold_is_said():
+    mirage = r'C:\Programs\Mirage\Mirage.exe'
+
+    def rule(**f):
+        f = dict({'Action': 'Allow', 'Active': 'TRUE', 'Dir': 'Out'}, **f)
+        return 'v2.31|' + '|'.join(f'{k}={v}' for k, v in f.items()) + '|'
+
+    rules = [
+        rule(App=r'C:\Program Files\Google\Chrome\chrome.exe', Name='a'),
+        rule(App=r'C:\Program Files\Google\Chrome\CHROME.EXE', Protocol=6),
+        rule(App=r'C:\Apps\Telegram\Telegram.exe', Protocol=17),
+        rule(App=r'%SystemRoot%\system32\svchost.exe', Svc='wuauserv'),
+        rule(Svc='DiagTrack'),
+        rule(App='System', Protocol=6, RPort=445),
+        # A Store app: no program, a package - Windows made the rule itself.
+        rule(Name='@{Some.App}', AppPkgId='S-1-15-2-1', LUOwn='S-1-5-21-1'),
+        # None of these gets anything to the internet past the hold:
+        rule(App=mirage),                                    # let out on purpose
+        rule(App=r'C:\x\lan.exe', RA4='LocalSubnet', RA6='LocalSubnet'),
+        rule(App=r'C:\x\nas.exe', RA4='192.168.0.0-192.168.255.255'),
+        rule(App=r'C:\x\dns.exe', Protocol=17, RPort=53),    # the DNS block wins
+        rule(App=r'C:\x\ping.exe', Protocol=1),
+        rule(App=r'C:\x\in.exe', Dir='In'),
+        rule(App=r'C:\x\off.exe', Active='FALSE'),
+        rule(App=r'C:\x\no.exe', Action='Block'),
+        rule(App=r'C:\x\old.exe', EmbedCtxt=tun.KILL_GROUP),
+        rule(App=r'C:\x\older.exe', EmbedCtxt=tun.LEGACY_KILL_GROUP),
+    ]
+    found = tun.lock_leaks(rules, carriers=[mirage])
+    assert found == {'programs': ['chrome.exe', 'svchost.exe', 'system',
+                                  'telegram.exe'], 'packaged': 1}, found
+    # A rule that names a public address beside a local one still leaks.
+    assert tun.lock_leaks([rule(App=r'C:\x\mix.exe', RA4='LocalSubnet',
+                                RA42='8.8.8.8')], carriers=[]) \
+        == {'programs': ['mix.exe'], 'packaged': 0}
+    assert tun.parse_rule(rules[0])['App'] == [
+        r'C:\Program Files\Google\Chrome\chrome.exe']
+
+    # Said in the window whether the lock is on or not, with who it is.
+    hold = {'Lock': '1', 'Programs': mirage}
+    for on in (hold, None):
+        state = tun.lock_state(_machine(on, rules=rules), carriers=[mirage])
+        assert state['on'] is bool(on) and state['leakCount'] == 4
+        assert state['problems'] == []
+        assert state['leaks'].startswith(
+            'Not held: chrome.exe, svchost.exe, system and 1 more, plus 1 '
+            'Store app rule.'), state['leaks']
+    clean = tun.lock_state(_machine(hold), carriers=[])
+    assert clean == {'on': True, 'problems': [], 'leaks': '', 'leakCount': 0}
 
 
 def test_explain():

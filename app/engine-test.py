@@ -226,6 +226,61 @@ def test_two_folders():
               next(s for s in e.servers() if s.file == one).path.startswith(a))
 
 
+class _HeldTun:
+    """The adapter's side of a hold, as tun.Tun answers for it."""
+
+    def __init__(self, firewall=False, lock=False, port=None):
+        self.firewall, self.lock, self.port = firewall, lock, port
+
+    def engaged_for(self, port):
+        return self.port is not None and self.port == port
+
+    def held_by_firewall(self):
+        return self.firewall
+
+    def held_by_kill_switch(self):
+        return self.firewall and not self.lock
+
+    def locked(self):
+        return self.firewall and self.lock
+
+
+def test_the_locks_hold_is_not_the_kill_switchs():
+    section('"internet only through Mirage" beside the kill switch')
+    with tempfile.TemporaryDirectory() as a:
+        e = engine.Engine(_NoProxy(), folder=a)
+        e.sysproxy.engaged_for = lambda port: False
+        e.running = lambda: None      # not whatever this machine is running
+
+        def held(kill_switch, **tun):
+            e.kill_switch = kill_switch
+            e.tun = _HeldTun(**tun)
+            return e.blocked(), e.holding(), e.kill_holding()
+
+        check('nothing held, nothing said',
+              held(False) == (False, False, False)
+              and held(True) == (False, False, False))
+        check("the kill switch's firewall hold is the kill switch holding",
+              held(True, firewall=True) == (True, True, True))
+        # Left by a copy that had it on, the switch turned off since: still
+        # a hold a drop must not walk past, and one Mirage may lift.
+        check('and is still a hold with the switch off',
+              held(False, firewall=True) == (True, False, True))
+        # The lock: the machine is blocked, and no switch is holding it or
+        # has anything to keep - a drop is tidied up like any other.
+        check("the lock blocks, and is not a switch's to hold",
+              held(False, firewall=True, lock=True) == (True, False, False))
+        check('with the kill switch on a drop is held as before',
+              held(True, firewall=True, lock=True) == (True, False, True))
+        check('and an adapter still up is the kill switch holding',
+              held(True, firewall=True, lock=True, port=e.port)
+              == (True, True, True))
+        e.running = lambda: {'pid': 1}
+        check('connected, nothing is blocked - the hold lets the adapter by',
+              held(True, firewall=True, lock=True, port=e.port)
+              == (False, True, False))
+
+
 def test_windscribe_order():
     section("the list in Windscribe's order")
     import countries
@@ -285,6 +340,7 @@ def main():
     test_missing_credential_is_quiet()
     test_provider_routing()
     test_two_folders()
+    test_the_locks_hold_is_not_the_kill_switchs()
     test_windscribe_order()
     print(f'\n{len(PASS)} passed, {len(FAIL)} failed')
     for name in FAIL:

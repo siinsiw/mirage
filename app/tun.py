@@ -49,6 +49,13 @@ it, rather than leave every program on the machine pointed at a port nobody
 answers. With it on (the default) leaving them pointed there is the point:
 the adapter stays and traffic fails until the window reconnects or is told
 to disconnect - see WRAPPER.
+
+All of that is about a connection that was up. The lock - "internet only
+through Mirage", off unless turned on - is about the rest of the time: from
+Windows starting until the first connect, after Disconnect, after quitting.
+It is the kill switch's firewall hold kept in place for as long as the lock
+is on, so being held is how the machine rests and a connection is the one
+thing that gets through. See KILL_PS for how, and for what it cannot hold.
 """
 
 import ctypes
@@ -197,7 +204,13 @@ def line_answers(resolver, timeout=1.5):
 
 
 def line_dns_checked():
-    """line_dns(), when it answers; None otherwise."""
+    """line_dns(), when it answers; None otherwise. Never with the lock on:
+    its hold blocks DNS on every address but the adapter's (KILL_PS), this
+    app's and sing-box's own lookups included, so the line's resolver cannot
+    be asked and waiting to find that out is a second and a half per
+    connect. Listed names are then looked up through the exit."""
+    if lock_on():
+        return None
     resolver = line_dns()
     return resolver if resolver and line_answers(resolver) else None
 
@@ -387,17 +400,68 @@ def build_config(port, keep=(), own=(), carriers=(), log_path=None,
 #   and lifting restores from whichever key there is and removes both, and
 #   both groups of rules.
 #
+# The lock - "internet only through Mirage" - is the same hold made the
+# resting state of the machine instead of an emergency measure:
+#
+#   It is placed when the lock is turned on and lifted only when the lock is
+#   turned off. Nothing else lifts it: not the next adapter, not Disconnect,
+#   not quitting, not Mirage opening again (Tun.release_firewall refuses).
+#
+#   It is not lifted for a connection either. A hold that is taken away
+#   while the adapter is up has to be put back by a script when the adapter
+#   goes, and the times that matter are the ones where no script gets to
+#   run: Windows restarting with a connection up, the script ended from Task
+#   Manager. So the block stays, and what the adapter carries is let through
+#   it by one more rule - outbound from the adapter's own address, which a
+#   connection has only while it is routed into the adapter. No adapter, no
+#   such connection: the rule matches nothing, and everything is held again
+#   the instant the adapter is gone, with nothing having to notice.
+#
+#   DNS stays blocked on every address but the adapter's, so a lookup into
+#   the adapter (answered by sing-box) passes and one to the router does not.
+#
+#   With the proxy setting instead of the adapter, the hold simply stays:
+#   the worker is one of the programs it allows, so what uses the proxy gets
+#   out through it and a program that ignores the proxy gets nowhere.
+#
+#   What it does not hold, and the window has to say (lock_leaks): a program
+#   with an allow rule of its own. Windows Firewall asks the profile's
+#   default only when no rule matches, so "block by default" stops nothing
+#   that somebody has already allowed by name - Store apps (Windows makes
+#   their rules itself), parts of Windows, and on a machine kept on a list
+#   of allowed programs, every program on the list. A block rule would beat
+#   those, but a block rule cannot say "except Mirage"; holding them takes
+#   filters below the firewall's own, which is not what this is.
+#
+#   That the hold is the lock's is one more value, `Lock`, in the same key -
+#   so the lock cannot be on with nothing held: the key is made by the block
+#   and removed by whatever undoes it. `Programs` beside it is what the hold
+#   lets out, for the window to compare with what it runs as now.
+#
 # Plain text, not a str.format template: it is put in front of WRAPPER, and
-# run on its own by Tun.release_firewall.
+# run on its own by Tun.release_firewall and Tun.set_lock.
 KILL_GROUP = 'Mirage kill switch'
 KILL_KEY = r'SOFTWARE\Mirage\KillSwitch'
 LEGACY_KILL_GROUP = 'Relay kill switch'
 LEGACY_KILL_KEY = r'SOFTWARE\Relay\KillSwitch'
+LOCK_VALUE = 'Lock'
+LOCK_PROGRAMS = 'Programs'
 KILL_PS = r'''
 $MirageKillGroup = 'Mirage kill switch'
 $MirageKillKey = 'HKLM:\SOFTWARE\Mirage\KillSwitch'
 $LegacyKillGroup = 'Relay kill switch'
 $LegacyKillKey = 'HKLM:\SOFTWARE\Relay\KillSwitch'
+# The adapter's own address (tun.ADDRESS), and every address a connection
+# can leave from that is not in the adapter's subnet, 198.18.0.0/30.
+$MirageTunAddress = '198.18.0.1'
+$MirageOffAdapter = @('1.0.0.0-198.17.255.255', '198.18.0.4-223.255.255.255', 'fe80::/10', 'fc00::/7', '2000::/3')
+
+function Test-MirageLock {
+    # Whether the hold in place is the lock's: only turning the lock off
+    # lifts that one.
+    $k = Get-ItemProperty -LiteralPath $MirageKillKey -ErrorAction SilentlyContinue
+    return [bool]($k -and ([string]$k.Lock -eq '1'))
+}
 
 function Remove-LegacyKillKey {
     Remove-Item -LiteralPath $LegacyKillKey -Recurse -Force -ErrorAction SilentlyContinue
@@ -410,7 +474,11 @@ function Remove-LegacyKillKey {
 }
 
 function Block-MirageOutbound {
-    param([string[]] $Programs)
+    param([string[]] $Programs, [switch] $Lock)
+    # A block made while the lock is on is the lock's block, whoever asks for
+    # it: made without the adapter's rule, the next connection would come up
+    # under a hold that lets nothing of it through.
+    if (-not $Lock -and (Test-MirageLock)) { $Lock = $true }
     try {
         $profiles = @(Get-NetFirewallProfile -PolicyStore PersistentStore -ErrorAction Stop)
     } catch {
@@ -439,9 +507,35 @@ function Block-MirageOutbound {
             }
         }
         New-NetFirewallRule -DisplayName "$MirageKillGroup - local network" -Group $MirageKillGroup -Direction Outbound -Action Allow -RemoteAddress @('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '169.254.0.0/16', '224.0.0.0/4', '255.255.255.255', 'fe80::/10', 'ff00::/8') -ErrorAction Stop | Out-Null
-        New-NetFirewallRule -DisplayName "$MirageKillGroup - no DNS (UDP)" -Group $MirageKillGroup -Direction Outbound -Action Block -Protocol UDP -RemotePort 53 -ErrorAction Stop | Out-Null
-        New-NetFirewallRule -DisplayName "$MirageKillGroup - no DNS (TCP)" -Group $MirageKillGroup -Direction Outbound -Action Block -Protocol TCP -RemotePort 53 -ErrorAction Stop | Out-Null
+        if ($Lock) {
+            # The lock stays through a connection, so the adapter's traffic
+            # has to pass it: whatever leaves from the adapter's own address
+            # is going into the adapter. Only on the profiles that allowed
+            # outbound before the hold: a machine that already blocked it by
+            # default is run on a list of allowed programs, and a rule that
+            # lets any program out through the adapter would open that list.
+            # Its allowed programs pass by their own rules, as they always did.
+            $saved = Get-ItemProperty -LiteralPath $MirageKillKey -ErrorAction SilentlyContinue
+            $open = @('Domain', 'Private', 'Public' | Where-Object { [string]$saved.$_ -ne 'Block' })
+            if ($open.Count) {
+                New-NetFirewallRule -DisplayName "$MirageKillGroup - through the adapter" -Group $MirageKillGroup -Direction Outbound -Action Allow -LocalAddress $MirageTunAddress -Profile $open -ErrorAction Stop | Out-Null
+            }
+            # And the DNS block leaves that address out - a block rule beats
+            # an allow rule, and a lookup into the adapter is the one that
+            # must get through.
+            New-NetFirewallRule -DisplayName "$MirageKillGroup - no DNS (UDP)" -Group $MirageKillGroup -Direction Outbound -Action Block -Protocol UDP -RemotePort 53 -LocalAddress $MirageOffAdapter -ErrorAction Stop | Out-Null
+            New-NetFirewallRule -DisplayName "$MirageKillGroup - no DNS (TCP)" -Group $MirageKillGroup -Direction Outbound -Action Block -Protocol TCP -RemotePort 53 -LocalAddress $MirageOffAdapter -ErrorAction Stop | Out-Null
+        } else {
+            New-NetFirewallRule -DisplayName "$MirageKillGroup - no DNS (UDP)" -Group $MirageKillGroup -Direction Outbound -Action Block -Protocol UDP -RemotePort 53 -ErrorAction Stop | Out-Null
+            New-NetFirewallRule -DisplayName "$MirageKillGroup - no DNS (TCP)" -Group $MirageKillGroup -Direction Outbound -Action Block -Protocol TCP -RemotePort 53 -ErrorAction Stop | Out-Null
+        }
         Set-NetFirewallProfile -Profile Domain, Private, Public -DefaultOutboundAction Block -ErrorAction Stop
+        if ($Lock) {
+            # Last, so the key says "lock" only once everything it promises
+            # is in place.
+            New-ItemProperty -LiteralPath $MirageKillKey -Name Programs -Value (@($Programs | Where-Object { $_ }) -join '|') -PropertyType String -Force -ErrorAction Stop | Out-Null
+            New-ItemProperty -LiteralPath $MirageKillKey -Name Lock -Value '1' -PropertyType String -Force -ErrorAction Stop | Out-Null
+        }
     } catch {
         $why = $_.Exception.Message
         # Half a block is no block, and the key is what Mirage reads as "held"
@@ -503,6 +597,11 @@ function Unblock-MirageOutbound {
 #   lets it go (Tun.tidy). And if sing-box itself goes, which takes the
 #   adapter with it, the firewall takes over the hold (KILL_PS) until a new
 #   adapter is up or Mirage is told to let go.
+#
+#   With the lock on (KILL_PS, Test-MirageLock) the firewall's hold is not
+#   this script's to touch at all: it does not lift it when the adapter comes
+#   up - the hold lets the adapter's traffic through by itself - and has
+#   nothing to put back when the adapter goes, however it goes.
 WRAPPER = r'''
 $ErrorActionPreference = 'Continue'
 $exe    = {exe}
@@ -659,8 +758,12 @@ while (-not $box.HasExited) {{
             $up = $true
             # A firewall hold left by the last adapter (see KILL_PS) is let
             # go only now, with this one carrying traffic: lifted before,
-            # the seconds in between would be on the bare line.
-            Unblock-MirageOutbound
+            # the seconds in between would be on the bare line. The lock's
+            # hold is never let go here: it stays, and passes this adapter's
+            # traffic by its address.
+            if (-not (Test-MirageLock)) {{
+                Unblock-MirageOutbound
+            }}
             Set-Content -LiteralPath $ready -Value 'up' -Encoding ascii
         }} elseif ((Get-Date) -gt $deadline) {{
             Set-Content -LiteralPath $failed -Value 'the network adapter did not come up' -Encoding utf8
@@ -676,8 +779,13 @@ if ($box.HasExited) {{
     if (-not (Test-Path -LiteralPath $failed) -and -not (Test-Path -LiteralPath $stop)) {{
         $why = "sing-box stopped by itself (exit " + $box.ExitCode + ")"
         # The adapter went with it, so every program is on the bare line
-        # again - unless the kill switch is on, and the firewall holds them.
-        if ($up -and (Test-Path -LiteralPath $holdf)) {{
+        # again - unless the lock is on, whose hold was there all along and
+        # is not made again here (a block that failed halfway undoes itself,
+        # and that must not be how a lock comes off) - or the kill switch is
+        # on, and the firewall holds them from now.
+        if (Test-MirageLock) {{
+            $why += '; nothing reaches the internet until Mirage reconnects or the lock is turned off'
+        }} elseif ($up -and (Test-Path -LiteralPath $holdf)) {{
             $fw = Block-MirageOutbound $allow
             if ($fw) {{
                 $why += "; $fw"
@@ -701,6 +809,15 @@ Remove-Item -LiteralPath $cfg -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath $pidf -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath $held -Force -ErrorAction SilentlyContinue
 Set-Content -LiteralPath $done -Value 'done' -Encoding ascii
+'''
+
+# Placing the lock, run elevated after KILL_PS (Tun.set_lock). What the
+# block said goes to a file, because elevation leaves no pipe to say it
+# down: 'ok', or the reason it is not holding.
+LOCK_ON = r'''
+$said = Block-MirageOutbound -Programs {allow} -Lock
+if (-not $said) {{ $said = 'ok' }}
+Set-Content -LiteralPath {said} -Value $said -Encoding utf8
 '''
 
 
@@ -747,6 +864,232 @@ def firewall_held():
         except OSError:
             continue
     return False
+
+
+def _hklm(path):
+    """Every value of a key under HKLM as {name: data}, or None when there
+    is no such key. Reading needs no elevation, which is the point: the
+    window asks these on its own, as often as it likes."""
+    if os.name != 'nt':
+        return None
+    import winreg
+    try:
+        key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path, 0,
+                             winreg.KEY_READ | winreg.KEY_WOW64_64KEY)
+    except OSError:
+        return None
+    out = {}
+    try:
+        n = 0
+        while True:
+            try:
+                name, data, _ = winreg.EnumValue(key, n)
+            except OSError:
+                break
+            out[name] = data
+            n += 1
+    finally:
+        winreg.CloseKey(key)
+    return out
+
+
+def lock_on(values_of=_hklm):
+    """Whether the hold in place is the lock's - "internet only through
+    Mirage" (KILL_PS). One value in the hold's own key, so it cannot say
+    "locked" with nothing held: the key is made by the block and goes with
+    whatever undoes it."""
+    got = values_of(KILL_KEY) or {}
+    return str(got.get(LOCK_VALUE) or '') == '1'
+
+
+def lock_programs(values_of=_hklm):
+    """The programs the lock's hold lets out, as it was placed."""
+    got = values_of(KILL_KEY) or {}
+    return [p for p in str(got.get(LOCK_PROGRAMS) or '').split('|') if p]
+
+
+def lock_stale(values_of=_hklm, now=None):
+    """What this copy runs as that the lock was not placed for: the lock
+    outlives the copy of Mirage that placed it (an installed one, then one
+    run from source), and a worker the hold does not let out cannot reach an
+    exit to connect through."""
+    had = {os.path.normcase(os.path.normpath(p))
+           for p in lock_programs(values_of)}
+    want = carriers_of_a_reconnect() if now is None else now
+    return [p for p in want
+            if os.path.normcase(os.path.normpath(p)) not in had
+            and os.path.isfile(p)]
+
+
+# Where Windows keeps what each profile is set to, and its rules - the local
+# settings Block-MirageOutbound changes. 1 is "block" for the default action.
+FW_POLICY = r'SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy'
+FW_PROFILES = (('Domain', 'DomainProfile'), ('Private', 'StandardProfile'),
+               ('Public', 'PublicProfile'))
+FW_RULES = (FW_POLICY + r'\FirewallRules',
+            r'SOFTWARE\Policies\Microsoft\WindowsFirewall\FirewallRules')
+
+
+def profile_gaps(values_of=_hklm):
+    """Profiles on which Windows Firewall is not blocking outbound by default
+    right now, as (name, 'off' | 'open'): the firewall turned off there, or
+    its setting put back to Allow by something that is not Mirage. Asked of
+    the machine rather than remembered from when the hold was placed - a
+    lock that stopped holding last week must not go on saying it holds."""
+    gaps = []
+    for name, key in FW_PROFILES:
+        got = values_of(FW_POLICY + '\\' + key)
+        if got is None:
+            continue
+        if got.get('EnableFirewall') == 0:
+            gaps.append((name, 'off'))
+        elif got.get('DefaultOutboundAction') != 1:
+            gaps.append((name, 'open'))
+    return gaps
+
+
+def parse_rule(text):
+    """One firewall rule as Windows keeps it -
+    'v2.31|Action=Allow|Active=TRUE|Dir=Out|App=C:\\x.exe|RA4=LocalSubnet|' -
+    as {field: [values]}; a field can come more than once."""
+    out = {}
+    for part in str(text).split('|'):
+        name, eq, value = part.partition('=')
+        if eq:
+            out.setdefault(name, []).append(value)
+    return out
+
+
+# Remote addresses a rule can name that are not the internet.
+_LOCAL_WORDS = frozenset(('localsubnet', 'defaultgateway', 'dhcp', 'wins',
+                          'dns'))
+
+
+def _stays_local(value):
+    text = str(value).strip().lower()
+    if text in _LOCAL_WORDS:
+        return True
+    ends = text.split('-', 1) if '-' in text else [text.split('/', 1)[0]]
+    try:
+        addrs = [ipaddress.ip_address(e.strip()) for e in ends]
+    except ValueError:
+        return False
+    return all(a.is_private or a.is_link_local or a.is_multicast
+               or a.is_loopback for a in addrs)
+
+
+def lock_leaks(rules=None, carriers=None, values_of=_hklm):
+    """Who the hold does not hold: programs with an outbound allow rule of
+    their own that reaches the internet. Windows Firewall asks a profile's
+    default only when no rule matches, so these go out as they did before.
+
+    Returns {'programs': [exe names, the most-allowed first], 'packaged': n}
+    - `packaged` being Store apps, whose rules Windows makes by itself.
+    `rules` is the rule strings; left out, they are read from the machine.
+
+    Left out of the count: Mirage's own rules and the programs the hold lets
+    out on purpose, rules that reach only the local network, rules for DNS
+    alone (the hold's own block beats them), and ICMP and the like.
+    """
+    if rules is None:
+        rules = []
+        for path in FW_RULES:
+            rules.extend((values_of(path) or {}).values())
+    ours = {os.path.normcase(os.path.normpath(p))
+            for p in (carriers_of_a_reconnect() if carriers is None
+                      else carriers)}
+    counts, packaged = {}, 0
+    for text in rules:
+        f = parse_rule(text)
+        if (_first(f, 'Dir') != 'Out' or _first(f, 'Action') != 'Allow'
+                or _first(f, 'Active').upper() != 'TRUE'):
+            continue
+        if _first(f, 'EmbedCtxt') in (KILL_GROUP, LEGACY_KILL_GROUP):
+            continue
+        if _first(f, 'Protocol') not in ('', '6', '17'):
+            continue
+        ports = f.get('RPort') or []
+        if ports and all(p == '53' for p in ports) and not f.get('RPort2_10'):
+            continue
+        remote = [v for name in ('RA4', 'RA6', 'RA42', 'RA62')
+                  for v in f.get(name) or ()]
+        if remote and all(_stays_local(v) for v in remote):
+            continue
+        app = _first(f, 'App')
+        if not app and not f.get('Svc'):
+            # No program named: a Store app's rule (by package), or a rule
+            # for every program, which is the same leak under no name.
+            packaged += 1
+            continue
+        # A rule for a service alone is a rule for the svchost.exe it runs in.
+        path = os.path.normcase(os.path.normpath(os.path.expandvars(
+            app or 'svchost.exe')))
+        if path in ours:
+            continue
+        name = os.path.basename(path) or path
+        counts[name] = counts.get(name, 0) + 1
+    programs = sorted(counts, key=lambda n: (-counts[n], n))
+    return {'programs': programs, 'packaged': packaged}
+
+
+def _first(fields, name):
+    return (fields.get(name) or [''])[0]
+
+
+def _listed(names):
+    return (', '.join(names[:-1]) + ' and ' + names[-1]
+            if len(names) > 1 else ''.join(names))
+
+
+def lock_state(values_of=_hklm, rules=None, carriers=None):
+    """What the window shows for the lock, asked of the machine each time.
+
+      on        the hold in place is the lock's
+      problems  sentences for what keeps a lock that is on from holding as
+                placed: the firewall off or set back to Allow on a profile,
+                or a hold placed for another copy of Mirage
+      leaks     a sentence for what this kind of hold never holds on this
+                machine - programs with allow rules of their own - or ''.
+                Said whether the lock is on or not, so it is known before
+                the lock is trusted with anything.
+      leakCount how many programs that is, Store apps apart
+
+    Never "holding" on the strength of a setting: with either list
+    non-empty the window has to say so wherever it says the lock is on.
+    """
+    on = lock_on(values_of)
+    problems = []
+    if on:
+        for name, what in profile_gaps(values_of):
+            problems.append(
+                f'Windows Firewall is turned off for the {name} profile, so '
+                'nothing is held there.' if what == 'off' else
+                f'The {name} profile was set back to allow outbound traffic '
+                'by something other than Mirage, so nothing is held there.')
+        stale = lock_stale(values_of, carriers)
+        if stale:
+            problems.append(
+                'The lock was placed for another copy of Mirage, and it does '
+                'not let ' + _listed([os.path.basename(p) for p in stale[:3]])
+                + ' out - so this copy may not be able to connect. Turn the '
+                'lock off and on again.')
+    found = lock_leaks(rules, carriers, values_of)
+    names, packaged = found['programs'], found['packaged']
+    said = ''
+    if names or packaged:
+        who = []
+        if names:
+            more = len(names) - 3
+            who.append(_listed(names[:3] + ([f'{more} more'] if more > 0
+                                            else [])))
+        if packaged:
+            who.append(f'{packaged} Store app rule'
+                       + ('' if packaged == 1 else 's'))
+        said = ('Not held: ' + ', plus '.join(who) + '. These have allow '
+                'rules of their own in Windows Firewall, which this lock '
+                'does not override - they reach the internet directly.')
+    return {'on': on, 'problems': problems, 'leaks': said,
+            'leakCount': len(names)}
 
 
 def explain(error):
@@ -1037,6 +1380,15 @@ class Tun:
     def held_by_firewall(self):
         return firewall_held()
 
+    def locked(self):
+        return lock_on()
+
+    def held_by_kill_switch(self):
+        """A firewall hold that is the kill switch's - left when sing-box
+        went by itself, and let go by the next connection, Disconnect or
+        Mirage opening again. The lock's hold is none of those things'."""
+        return firewall_held() and not lock_on()
+
     def ended_by_itself(self):
         """The script finished without being asked: a record still here, its
         done file written, and no stop file of ours. stop() writes the stop
@@ -1046,15 +1398,10 @@ class Tun:
                     and os.path.exists(self._path('done'))
                     and not os.path.exists(self._path('stop')))
 
-    def release_firewall(self):
-        """Lift a firewall hold (KILL_PS) and put the profiles back as they
-        were. Needs administrator rights, so from an unelevated window it is
-        one UAC prompt. True when nothing is held any more - False when the
-        prompt was refused, and the machine stays as it was."""
-        if not firewall_held():
-            return True
-        script, script_path = elevated(KILL_PS + '\nUnblock-MirageOutbound\n',
-                                       self.dir, 'release')
+    def _elevated_and_wait(self, body, stem):
+        """Run KILL_PS and `body` elevated, and wait for it to finish: one
+        UAC prompt from an unelevated window. Refused, nothing ran."""
+        script, script_path = elevated(KILL_PS + body, self.dir, stem)
         try:
             if is_admin():
                 subprocess.run(['powershell'] + script, capture_output=True,
@@ -1072,7 +1419,63 @@ class Tun:
         except (OSError, subprocess.SubprocessError):
             pass
         discard(script_path)
+
+    def release_firewall(self, force=False):
+        """Lift a firewall hold (KILL_PS) and put the profiles back as they
+        were. Needs administrator rights, so from an unelevated window it is
+        one UAC prompt. True when nothing is held any more - False when the
+        prompt was refused, and the machine stays as it was.
+
+        And False, with nothing asked and nothing changed, when the hold is
+        the lock's: every caller but set_lock is something that used to mean
+        "let go" - the next connection, Disconnect, quitting, Mirage opening
+        again - and none of them lets go of the lock. Refused here rather
+        than at each of them, so one that is added later cannot forget."""
+        if not firewall_held():
+            return True
+        if lock_on() and not force:
+            return False
+        self._elevated_and_wait('\nUnblock-MirageOutbound\n', 'release')
         return not firewall_held()
+
+    def set_lock(self, on, programs=None):
+        """Turn "internet only through Mirage" on or off. (ok, said).
+
+        On: the hold is placed now, as the lock's (KILL_PS, -Lock), letting
+        out `programs` (carriers_of_a_reconnect() unless given) and whatever
+        goes through the adapter. Placed again over a lock that is already
+        on, it is made afresh for the programs this copy runs as. `said` is
+        what the elevated side reported: '' when it holds, the reason when
+        the firewall would not hold or is turned off for a profile - and ok
+        is whether the lock is on afterwards, read back from the machine,
+        not whether the script was run.
+
+        Off: the hold is lifted and the profiles are put back exactly as
+        they were saved. ok is whether nothing is held any more.
+
+        One UAC prompt either way from an unelevated window; refused,
+        nothing changed and said says so.
+        """
+        if not on:
+            if firewall_held():
+                self._elevated_and_wait('\nUnblock-MirageOutbound\n', 'unlock')
+            if firewall_held():
+                return False, ('Windows was not given administrator approval, '
+                               'so the lock is still on.')
+            return True, ''
+        os.makedirs(self.dir, exist_ok=True)
+        self._remove('lock.said')
+        allow = carriers_of_a_reconnect() if programs is None else programs
+        self._elevated_and_wait(LOCK_ON.format(
+            allow=_ps_list(allow),
+            said=_ps_string(self._path('lock.said'))), 'lock')
+        said = self._read('lock.said')
+        self._remove('lock.said')
+        if not lock_on():
+            return False, (said if said and said != 'ok' else
+                           'Windows was not given administrator approval, so '
+                           'the lock was not placed.')
+        return True, ('' if said == 'ok' else said)
 
     def tidy(self):
         """After a crash: an adapter whose worker is gone is wreckage.

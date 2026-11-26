@@ -27,6 +27,7 @@ class Tun:
         self.port = port
         self.hold = False
         self.firewall = False
+        self.lock = False     # "internet only through Mirage": the hold stays
         self.stops = 0
 
     def engaged_for(self, port):
@@ -45,7 +46,16 @@ class Tun:
     def held_by_firewall(self):
         return self.firewall
 
-    def release_firewall(self):
+    def locked(self):
+        return self.firewall and self.lock
+
+    def held_by_kill_switch(self):
+        return self.firewall and not self.lock
+
+    def release_firewall(self, force=False):
+        # As tun.Tun: the lock's hold is let go by turning the lock off only.
+        if self.locked() and not force:
+            return False
         self.firewall = False
         return True
 
@@ -150,6 +160,75 @@ def test_handoff_without_the_kill_switch_puts_everything_back():
     t = _tun_runner(kill_switch=False)
     t.disconnect(quiet=True, hold=t.holding())
     assert t.engine.tun.stops == 1
+
+
+# -- "internet only through Mirage" -------------------------------------------
+
+def _locked(r):
+    r.engine.tun.firewall = r.engine.tun.lock = True
+    return r
+
+
+def test_the_locks_hold_is_not_a_kill_switch_holding():
+    # Kill switch off, lock on, the config's program gone: the machine is
+    # blocked - and nothing here is holding it, or has anything to let go.
+    r = _locked(_proxy_runner(kill_switch=False))
+    assert r.status()['locked']
+    r.box.alive = False
+    assert r.blocked(), 'nothing gets out'
+    assert not r.holding() and not r.kill_holding()
+    # With the kill switch on a drop is held as it always was.
+    k = _locked(_proxy_runner())
+    k.box.alive = False
+    assert k.blocked() and k.kill_holding()
+    assert k.holding(), 'Windows is still pointed at the port'
+    k.sysproxy.port = None
+    assert not k.holding(), 'the firewall hold alone is the lock\'s'
+
+
+def test_nothing_a_config_does_lets_go_of_the_lock():
+    for r in (_locked(_proxy_runner(kill_switch=False)),
+              _locked(_tun_runner(kill_switch=False)),
+              _locked(_proxy_runner()), _locked(_tun_runner())):
+        r.disconnect(quiet=True, hold=r.holding())
+        assert r.engine.tun.firewall and r.engine.tun.locked()
+        assert r.status()['locked']
+    # The kill switch's own hold still goes with a disconnect.
+    r = _proxy_runner(kill_switch=False)
+    r.engine.tun.firewall = True
+    r.disconnect(quiet=True)
+    assert not r.engine.tun.firewall
+
+
+def test_a_drop_under_the_lock_alone_is_a_drop_not_a_block():
+    r = _locked(_proxy_runner(kill_switch=False))
+    r._prefs['reconnect_on_drop'] = False
+    s = _section(r)
+    sent = []
+    s.owner._emit = lambda name, payload=None: sent.append((name, payload))
+    s.owner._retray = lambda *a: None
+    s.owner._holding = False
+    r.box.alive = False
+    s.watch_drop()
+    assert [name for name, _ in sent] == ['Dropped']
+    assert not s.owner._holding and not r.owns_hold
+    assert sent[0][1]['status']['locked'], 'the window says why nothing loads'
+    assert r.engine.tun.locked(), 'and the lock is where it was'
+    # The home's Connect is plain Connect then: the lock blocking is not a
+    # held config to bring back, even with one remembered from before.
+    assert s.take_reconnect() is None
+    s._reconnect = ('c1', False, '')
+    assert r.blocked() and s.take_reconnect() is None
+    # The same drop with the kill switch on is the kill switch's to hold.
+    k = _locked(_proxy_runner())
+    s = _section(k)
+    del sent[:]
+    s.owner._emit = lambda name, payload=None: sent.append((name, payload))
+    s.owner._retray = lambda *a: None
+    k.box.alive = False
+    s.watch_drop()
+    assert [name for name, _ in sent] == ['Blocked'] and s.owner._holding
+    assert s.take_reconnect() == ('c1', False, '')
 
 
 # -- the kill switch flipped while a config is up -----------------------------

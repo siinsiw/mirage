@@ -383,7 +383,9 @@
   <p class="hint" id="hint"></p>
   <!-- The kill switch at work: the connection dropped (or a switch found
        nothing) and Windows is held on Mirage, so nothing goes out on the bare
-       line. Connect reconnects; this is the other way out. -->
+       line. Connect reconnects; this is the other way out. With the lock on
+       ("Internet only through Mirage") the other way out is turning the
+       lock off, and the button says that instead. -->
   <div class="blocked" id="blocked" role="status" hidden>
     <button class="btn btn--quiet btn--auto" id="unblock" type="button">Disconnect and restore internet</button>
   </div>
@@ -953,6 +955,27 @@
       <button class="toggle" id="killSwitch" type="button"
               role="switch" aria-checked="true"
               aria-label="Block internet if the connection drops"><span></span></button>
+    </section>
+
+    <!-- 2a' - the lock. Off unless turned on. The kill switch is about a
+         connection that was up; this is about the rest of the time - from
+         Windows starting until the first connect, after Disconnect, after
+         quitting. Its note is where it says what it is not holding, and it
+         is never left empty to look better than the machine is. -->
+    <section class="setrow pane--line pane--stacked" id="prefLock" hidden>
+      <span class="pane__glyph"><svg class="ico" aria-hidden="true"><use href="#i-shield-ok"/></svg></span>
+      <span class="pane__copy">
+        <h3 class="pane__title">Internet only through Mirage</h3>
+        <p class="pane__why">Windows Firewall keeps this PC offline whenever
+          Mirage is not connected: from the moment Windows starts, after
+          Disconnect, and after quitting. Connecting, or turning this off,
+          is the only way out. Each change asks for administrator
+          approval.</p>
+        <p class="note" id="lockSaid" hidden></p>
+      </span>
+      <button class="toggle" id="lockdown" type="button"
+              role="switch" aria-checked="false"
+              aria-label="Internet only through Mirage"><span></span></button>
     </section>
 
     <!-- 2b - and how. Two answers of the same weight, so the two-position

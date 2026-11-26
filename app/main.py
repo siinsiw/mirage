@@ -856,6 +856,10 @@ class Api:
                 # "Block internet if the connection drops" - on unless
                 # turned off. See Engine.kill_switch.
                 'killSwitch': self._engine.kill_switch,
+                # "Internet only through Mirage": whether it is on, and what
+                # keeps it from holding - asked of the machine, never kept
+                # as a setting (tun.lock_state).
+                'lock': self._lock_state(),
                 # Whether exit addresses may be sent to the IP-owner lookup
                 # (the company chips in the timing sheet).
                 'ownerLookup': self._settings.get('ownerLookup', True)
@@ -923,9 +927,12 @@ class Api:
             # And the firewall's hold, when sing-box went too (tun.KILL_PS).
             # Not on this thread: lifting it may be a UAC prompt, and the
             # page is waiting on this answer to draw anything at all.
+            # Never the lock's hold: with "internet only through Mirage" on,
+            # opening Mirage lifts nothing - connecting does, or turning the
+            # lock off.
             try:
                 if (not self._engine.running()
-                        and self._engine.tun.held_by_firewall()):
+                        and self._engine.tun.held_by_kill_switch()):
                     threading.Thread(
                         target=self._release_firewall_after_crash,
                         daemon=True).start()
@@ -1126,7 +1133,7 @@ class Api:
                 if not self._engine.expected_up or self._engine.running():
                     continue
                 self._engine.expected_up = False
-                held = self._engine.blocked()
+                held = self._engine.kill_holding()
             finally:
                 self._engine.lock.release()
             self._since = None
@@ -1161,7 +1168,14 @@ class Api:
                     or not self._adapter_lost()):
                 return
             self._engine.expected_up = False
-            held = self._engine.tun.held_by_firewall()
+            # The kill switch's own hold, which the script raised as sing-box
+            # went - or, with the lock on, the lock's, which was there
+            # already and stands in for it when the kill switch is on. With
+            # the kill switch off the drop is put back as it always was, and
+            # the lock holds on its own.
+            t = self._engine.tun
+            held = (t.held_by_kill_switch()
+                    or (self._engine.kill_switch and t.locked()))
             try:
                 # With the hold in place the worker goes and the hold stays:
                 # Reconnect lifts it once a new adapter is up, Disconnect
@@ -1211,9 +1225,11 @@ class Api:
         # Configs' own kill switch's to let go of, not this one's.
         r = self._configs.runner
         configs_hold = bool(r.owns_hold and not self._engine.engaged())
+        # The lock's hold is not this switch's to let go of, and with only
+        # that in place there is nothing here to put back.
         if not on and not self._engine.running() and not configs_hold and (
                 self._engine.engaged()
-                or self._engine.tun.held_by_firewall()):
+                or self._engine.tun.held_by_kill_switch()):
             try:
                 self._engine.disconnect(quiet=True)
                 released = True
@@ -1224,7 +1240,56 @@ class Api:
         # own settings, not this one.
         update_settings(self._settings,
                         lambda st: st.__setitem__('killSwitch', on))
-        return {'ok': True, 'killSwitch': on, 'released': released}
+        return {'ok': True, 'killSwitch': on, 'released': released,
+                'locked': self._engine.tun.locked()}
+
+    def _lock_state(self):
+        """tun.lock_state(), or an empty answer where it cannot be asked -
+        the page hides the row then rather than show a switch that would do
+        nothing."""
+        try:
+            return tun.lock_state()
+        except Exception:
+            return {'on': False, 'problems': [], 'leaks': '', 'leakCount': 0}
+
+    def setLockdown(self, on):
+        """"Internet only through Mirage": Windows Firewall holds everything
+        on this machine whenever Mirage is not connected - from Windows
+        starting, after Disconnect, after quitting - and only a connection,
+        or turning this off, lets anything out.
+
+        On places the hold now (and with a connection up, nothing changes
+        for it: the hold lets the connection through). Off lifts it and puts
+        the firewall back exactly as it was saved. Either is one UAC prompt
+        from an unelevated window; refused, nothing changed.
+
+        Returns {ok, lock, status, error, said}: `lock` is read back from
+        the machine, so a lock that did not take is not shown as on, and
+        `said` is what the firewall reported when it is on but not holding
+        everywhere.
+        """
+        on = bool(on)
+        if self._busy:
+            return {'ok': False, 'lock': self._lock_state(),
+                    'status': self.status(),
+                    'error': 'Not while it is connecting. Try once it settles.'}
+        try:
+            ok, said = self._engine.tun.set_lock(on)
+        except Exception as e:
+            ok, said = False, str(e)[:200]
+        try:
+            # Off, and nothing else is holding: what the page showed as held
+            # is plain "Disconnected" again.
+            if not (self._engine.kill_holding()
+                    or self._configs.runner.kill_holding()):
+                self._holding = False
+        except Exception:
+            pass
+        self._retray()
+        if ok and not on:
+            threading.Thread(target=self._look_up_self, daemon=True).start()
+        return {'ok': ok, 'lock': self._lock_state(), 'status': self.status(),
+                'error': '' if ok else said, 'said': said if ok else ''}
 
     def setSystemProxy(self, on):
         """Whether connecting should move the whole machine or just serve.
@@ -3584,15 +3649,21 @@ class Api:
                         quiet=True, hold=self._engine.holding())
                 except Exception:
                     pass
-                blocked = False
+                blocked = held = locked = False
                 try:
                     # Or held on the Configs section's port, when this was a
                     # move from a config that the kill switch kept pointed.
                     blocked = (self._engine.blocked()
                                or self._configs.runner.blocked())
+                    # The lock's hold blocks too, and the page says so - but
+                    # it is not a held proxy setting or adapter for boot()
+                    # to leave alone.
+                    held = (self._engine.kill_holding()
+                            or self._configs.runner.kill_holding())
+                    locked = self._engine.tun.locked()
                 except Exception:
                     pass
-                self._holding = blocked
+                self._holding = held
                 self._retray('off')
                 # The port goes with it: the one failure the page has to name
                 # a number in is the port being held by somebody else, and
@@ -3600,6 +3671,7 @@ class Api:
                 self._emit('Failed', {'kind': kind, 'detail': str(e),
                                       'port': self._engine.port,
                                       'blocked': blocked,
+                                      'locked': locked,
                                       'mode': mode,
                                       'exitProviders': sorted(tried)})
             finally:
@@ -3947,7 +4019,10 @@ class Api:
         # Straight away rather than on the next tick: the address just
         # changed back and the window is still showing the exit's.
         threading.Thread(target=self._look_up_self, daemon=True).start()
-        return {'ok': True, 'session': {'minutes': minutes}}
+        # With the lock on, Disconnect takes the connection down and the
+        # internet stays off: the page says that instead of "back to normal".
+        return {'ok': True, 'session': {'minutes': minutes},
+                'locked': self._engine.tun.locked()}
 
     def minimise(self):
         if self._window:

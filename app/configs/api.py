@@ -479,18 +479,25 @@ class Section:
                 kind = str(e).split(':')[0] if str(e) else type(e).__name__
                 # Held by either side: this one's port, or the provider's,
                 # left pointed at when the handoff above held it.
-                blocked = False
+                blocked = held = locked = False
                 try:
                     blocked = self.runner.blocked() or owner._engine.blocked()
+                    # The lock's hold blocks as well, and the page says so,
+                    # but it is no kill switch holding a connection to bring
+                    # back: with only that in place Connect is plain Connect.
+                    held = (self.runner.kill_holding()
+                            or owner._engine.kill_holding())
+                    locked = owner._engine.tun.locked()
                 except Exception:
                     pass
-                owner._holding = blocked
-                if blocked:
+                owner._holding = held
+                if held:
                     self._reconnect = (cid, auto, country)
                 owner._retray('off')
                 owner._emit('Failed', {'kind': kind, 'detail': str(e)[:600],
                                        'port': self.runner.port or 0,
-                                       'blocked': blocked, 'mode': 'configs'})
+                                       'blocked': blocked, 'locked': locked,
+                                       'mode': 'configs'})
                 self._emit('list', list=self._listing())
             finally:
                 owner._busy = False
@@ -588,7 +595,7 @@ class Section:
     def take_reconnect(self):
         """The config to bring back when the home's Connect is pressed while
         this section's kill switch is holding, or None."""
-        if self._reconnect and self.runner.blocked():
+        if self._reconnect and self.runner.kill_holding():
             return self._reconnect
         return None
 
@@ -604,7 +611,7 @@ class Section:
             if not r.expected_up or r.alive():
                 return
             r.expected_up = False
-            held = r.blocked()
+            held = r.kill_holding()
             cur = (r.current, r.auto, r.country)
         finally:
             r.lock.release()

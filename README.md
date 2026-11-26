@@ -82,6 +82,16 @@ Mirage keeps account data and settings in `%LOCALAPPDATA%\Mirage`. You can move 
 
 **Kill switch.** *Block internet if the connection drops* is on by default. If the connection drops, nothing goes out on your normal line until you reconnect or press **Disconnect**. In Tunnel mode, if the tunnel program itself stops (a crash, or an antivirus removing `sing-box.exe`), Windows Firewall takes over and blocks the internet for everything except Mirage, until Mirage reconnects, you press **Disconnect**, or Mirage is opened again. Lifting that block needs administrator approval (one UAC prompt).
 
+**Internet only through Mirage (the lock).** Off by default; it is in **Settings**, under the kill switch. The kill switch acts when a connection drops. The lock is for everything else: with it on, Windows Firewall keeps this PC offline whenever Mirage is not connected. That covers the time from Windows starting until you connect, the time after **Disconnect**, and after Mirage is quit or crashes. Opening Mirage does not lift it. There are two ways out: connect, or turn the lock off. Turning it on or off needs administrator approval (one UAC prompt each time), and turning it off puts your firewall settings back as they were.
+
+What the lock does not do:
+
+- It does not hold a program that has its own *allow* rule in Windows Firewall. Windows asks a profile's default only when no rule matches, so those programs reach the internet directly, lock or no lock. Store apps get such rules from Windows by themselves, and a PC run with a firewall manager on a list of allowed programs has one for almost everything. Mirage reads the rules and names the programs it found, beside the switch and wherever it says the lock is on.
+- If Windows Firewall is turned off for a network profile, nothing is held on that profile. Mirage says so in the same places.
+- While the lock is on and Mirage is not connected, nothing on the PC can look up a name, Mirage included. Connecting to pinned servers (dialled by address) works; signing in to a provider, **Update servers** and **Check** for a new version work once you are connected, or with the lock off.
+- Mirage itself and the tunnel programs beside it are let out, so that Mirage can connect; the local network (printers, shares) stays reachable.
+- With *How Windows is routed* set to **Proxy setting**, only programs that use the Windows proxy get out while connected; everything else stays blocked rather than going around.
+
 ### Check for a newer version
 
 Open **Settings → About this copy** and click **Check**. Mirage asks GitHub for its list of releases and says whether a newer Windows version is out; nothing about your computer is sent. It only checks when you click.
@@ -94,7 +104,7 @@ Open **Settings → About this copy** and click **Check**. Mirage asks GitHub fo
 
 ### If the internet stays blocked after Mirage is gone
 
-Opening Mirage again lifts the kill switch's firewall block. If Mirage is no longer on this computer, lift it by hand: open PowerShell **as administrator** and run
+Opening Mirage again lifts the kill switch's firewall block. It does not lift the lock (*Internet only through Mirage*): for that, turn the lock off in **Settings**, and do it before removing Mirage. If Mirage is no longer on this computer, lift either one by hand: open PowerShell **as administrator** and run
 
 ```powershell
 Set-NetFirewallProfile -Profile Domain,Private,Public -DefaultOutboundAction NotConfigured
@@ -102,7 +112,7 @@ Remove-NetFirewallRule -Group 'Mirage kill switch' -ErrorAction SilentlyContinue
 Remove-Item 'HKLM:\SOFTWARE\Mirage\KillSwitch' -Recurse -ErrorAction SilentlyContinue
 ```
 
-(Mirage saves your previous firewall setting under that registry key and normally puts it back exactly; `NotConfigured` is the Windows default.)
+(Mirage saves your previous firewall setting under that registry key and normally puts it back exactly; `NotConfigured` is the Windows default. The lock is a value in the same key, so removing the key turns the lock off as well. If this PC blocked outbound traffic by default before Mirage, set that again in your firewall manager afterwards.)
 
 Versions from before the app was renamed used the name Relay for the same things. If the block came from one of those, also run:
 

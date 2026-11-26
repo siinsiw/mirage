@@ -917,22 +917,113 @@ setInterval(paintClock, 1000);
 function showBlocked(why) {
   state.mode = 'fail';
   state.blocked = true;
+  state.lockedOut = false;
   setIp($('exitIp'), '—', false);
   $('exitPlace').textContent = 'not connected';
   $('exitFlag').style.backgroundImage = '';
   setStatus('Blocked', 'fail', 'Internet is blocked', '');
-  setHint(`${why} Nothing reaches the internet outside Mirage until you `
-    + 'reconnect, or disconnect to use your normal connection.', true);
+  // With the lock on, Disconnect does not bring the internet back - the
+  // lock holds whether or not anything is connected - so the other way out
+  // is the lock itself, and both the sentence and the button say so.
+  const locked = lockOn();
+  setHint(locked
+    ? `${why} “Internet only through Mirage” is on, so nothing reaches the `
+      + 'internet until you reconnect or turn the lock off.'
+    : `${why} Nothing reaches the internet outside Mirage until you `
+      + 'reconnect, or disconnect to use your normal connection.', true);
+  $('unblock').textContent = locked
+    ? 'Turn the lock off' : 'Disconnect and restore internet';
   $('blocked').hidden = false;
   render();
 }
 
 function clearBlocked() {
   state.blocked = false;
+  state.lockedOut = false;
   $('blocked').hidden = true;
 }
 
+/* "Internet only through Mirage" - the lock. What the backend last read off
+   the machine (tun.lock_state): whether it is on, what keeps it from
+   holding as placed (problems), and what this kind of hold never holds on
+   this PC (leaks). Never a setting remembered here: every answer that
+   carries it replaces it. */
+function lockOn() { return !!(state.lock && state.lock.on); }
+
+/* Everything the lock is not holding, as one sentence or ''. Shown wherever
+   the lock is said to be on: a lock with holes is said with its holes. */
+function lockFlaws() {
+  const lock = state.lock || {};
+  return [...(lock.problems || []), lock.leaks || ''].filter(Boolean).join(' ');
+}
+
+function paintLock() {
+  const lock = state.lock;
+  // A backend that does not describe it hides the row, like the kill switch.
+  $('prefLock').hidden = !lock;
+  if (!lock) return;
+  $('lockdown').setAttribute('aria-checked', String(!!lock.on));
+  // Off, what it would leave out is still said - before it is trusted with
+  // anything - but calmly; on, the same words are a fault.
+  const text = lock.on ? lockFlaws() : (lock.leaks || '');
+  $('lockSaid').hidden = !text;
+  said($('lockSaid'), text, lock.on && text ? 'bad' : '');
+}
+
+function takeLock(lock) {
+  if (!lock || typeof lock !== 'object') return;
+  state.lock = lock;
+  paintLock();
+}
+
+/* A status or an error that says only whether the lock is on. */
+function noteLocked(on) {
+  if (typeof on !== 'boolean' || !state.lock || state.lock.on === on) return;
+  state.lock = { ...state.lock, on };
+  paintLock();
+}
+
+/* The lock at rest. Nothing is connected and nothing leaves this PC, which
+   is what was asked for - so it is not said in red, unless it follows a
+   connect that failed or the lock is not holding everything. The two ways
+   out are the ones it names: Connect (the big button), or the lock off
+   (the button under the sentence). */
+function showLocked(why, failed) {
+  state.mode = failed ? 'fail' : 'off';
+  state.blocked = false;
+  state.lockedOut = true;
+  setIp($('exitIp'), '—', false);
+  $('exitPlace').textContent = 'not connected';
+  $('exitFlag').style.backgroundImage = '';
+  if (failed) setStatus('Not connected', 'fail', 'Could not connect', '');
+  else setStatus('Locked', 'off', 'Internet is off until you connect', '');
+  const flaws = lockFlaws();
+  setHint(`${why ? `${why} ` : ''}“Internet only through Mirage” is on: `
+    + 'nothing on this PC reaches the internet until Mirage connects. '
+    + `Connect, or turn the lock off.${flaws ? ` ${flaws}` : ''}`,
+  !!failed || !!flaws);
+  $('unblock').textContent = 'Turn the lock off';
+  $('blocked').hidden = false;
+  render();
+}
+
+/* Not connected, from a status: held by the kill switch, at rest under the
+   lock, or simply off. For the answers that change which of those it is
+   without an event of their own - the lock's switch, and boot. */
+function showIdle(s, news) {
+  if (!s || s.state === 'on' || state.mode === 'busy') return;
+  noteLocked(s.locked);
+  if (s.blocked && s.locked) { showLocked(''); return; }
+  if (s.blocked) { showBlocked('The connection dropped.'); return; }
+  clearBlocked();
+  state.mode = 'off';
+  setStatus('Disconnected', 'off', '', '');
+  setHint(news || '');
+  render();
+}
+
 window.onBlocked = (info) => {
+  noteLocked(info && info.status && info.status.locked);
   // 'adapter': sing-box itself went, and Windows Firewall holds traffic
   // until Reconnect brings up a new adapter or Disconnect lets it go.
   showBlocked(info && info.reason === 'adapter'
@@ -941,8 +1032,11 @@ window.onBlocked = (info) => {
 };
 
 /* The same drop with the kill switch off: Windows has already been put
-   back, so this is only the news. */
-window.onDropped = () => {
+   back, so this is only the news. With the lock on it is not back on the
+   normal connection - the lock holds it - and that is the news instead. */
+window.onDropped = (info) => {
+  noteLocked(info && info.status && info.status.locked);
+  if (lockOn()) { showLocked('The connection dropped.'); return; }
   clearBlocked();
   state.mode = 'off';
   setIp($('exitIp'), '—', false);
@@ -953,9 +1047,32 @@ window.onDropped = () => {
   render();
 };
 
+/* One answer from the lock's switch, wherever it was pressed: the lock as
+   the machine now has it, and the front of the app to match. */
+async function setLock(want) {
+  let r;
+  try { r = await window.pywebview.api.setLockdown(want); } catch (err) { r = null; }
+  if (r && r.lock) takeLock(r.lock);
+  if (r && r.ok && r.status) {
+    showIdle(r.status, want ? ''
+      : 'The lock is off. Windows is back on your normal connection.');
+  }
+  return r;
+}
+
 $('unblock').addEventListener('click', async () => {
   const b = $('unblock');
   b.disabled = true;
+  if (lockOn()) {
+    // The way out of the lock that is not Connect. One UAC prompt; refused,
+    // the lock is still on and the sentence says so.
+    const r = await setLock(false);
+    b.disabled = false;
+    if (!r || !r.ok) {
+      setHint((r && r.error) || 'The lock could not be turned off.', true);
+    }
+    return;
+  }
   let r;
   try { r = await window.pywebview.api.disconnect(); } catch (err) { r = null; }
   b.disabled = false;
@@ -964,12 +1081,15 @@ $('unblock').addEventListener('click', async () => {
 });
 
 window.onFailed = (err) => {
+  noteLocked(err && err.locked);
   if (err && err.blocked) {
     // A switch that found nothing to switch to, with the kill switch
-    // holding: the reason first, then that the line is held.
+    // holding: the reason first, then that the line is held. Or a connect
+    // that failed under the lock, which holds as it did before the attempt.
     window.onFailedPlain(err);
     const why = $('hint').textContent;
-    showBlocked(why ? `${why}` : 'Could not connect.');
+    if (err.locked) showLocked(why || 'Could not connect.', true);
+    else showBlocked(why ? `${why}` : 'Could not connect.');
     return;
   }
   window.onFailedPlain(err);
@@ -1075,6 +1195,14 @@ window.onFailedPlain = (err) => {
 };
 
 window.onDisconnected = (info) => {
+  // With the lock on the connection is down and the internet is not back:
+  // "Windows is back to normal" would be the one thing that is not true.
+  if (lockOn()) {
+    showLocked(info && info.minutes
+      ? `Disconnected after ${info.minutes} minute${info.minutes === 1 ? '' : 's'}.`
+      : 'Disconnected.');
+    return;
+  }
   clearBlocked();
   state.mode = 'off';
   setIp($('exitIp'), '—', false);
@@ -2661,6 +2789,7 @@ function paintPrefs(info) {
   $('prefKill').hidden = !('killSwitch' in info);
   if ('killSwitch' in info) state.killSwitch = info.killSwitch !== false;
   $('killSwitch').setAttribute('aria-checked', String(state.killSwitch !== false));
+  if ('lock' in info) takeLock(info.lock); else paintLock();
   if ('ownerLookup' in info) state.ownerLookup = info.ownerLookup !== false;
   $('ownerLookup').setAttribute('aria-checked', String(state.ownerLookup !== false));
   if (info.routeWith) state.routeWith = info.routeWith;
@@ -3618,6 +3747,10 @@ async function bootSteps() {
   const s = info.status || {};
   if (s.state === 'on') {
     window.onConnected(s);
+  } else if (s.blocked && s.locked) {
+    // The lock at rest - how this PC is meant to be whenever Mirage is not
+    // connected, and so what a window opening after Windows starts finds.
+    showLocked('');
   } else if (s.blocked) {
     // The page loaded again while the kill switch was holding the line.
     showBlocked('The connection dropped.');
@@ -3650,8 +3783,11 @@ async function bootSteps() {
       && !document.querySelector('dialog[open]')) {
     window.cfgShell.enter(true);
   }
-  // Configs' own Connect on opening, when it is set and nothing is up.
-  if (window.cfgSection && s.state !== 'on' && !s.blocked && !lacking.length) {
+  // Configs' own Connect on opening, when it is set and nothing is up. The
+  // lock at rest is "nothing is up" too - and the case connecting on
+  // opening matters most for - where a kill switch holding is not.
+  if (window.cfgSection && s.state !== 'on' && (!s.blocked || s.locked)
+      && !lacking.length) {
     window.cfgSection.autostart();
   }
 }
@@ -4361,9 +4497,36 @@ $('killSwitch').addEventListener('click', async () => {
   busy(sw, false);
   if (r && r.ok) {
     state.killSwitch = !!r.killSwitch;
+    noteLocked(r.locked);
     if (r.released) window.onDisconnected({});
   }
   sw.setAttribute('aria-checked', String(state.killSwitch !== false));
+});
+
+/* The lock. The switch moves on the press and waits, amber, for the answer
+   - which is a UAC prompt away - and then shows what the machine says, not
+   what was asked for: a lock that did not take slides back, and one that
+   took but is not holding everywhere says where. */
+$('lockdown').addEventListener('click', async () => {
+  const sw = $('lockdown');
+  if (sw.dataset.busy === '1') return;
+  const want = !lockOn();
+  sw.setAttribute('aria-checked', String(want));
+  busy(sw, true);
+  $('lockSaid').hidden = false;
+  said($('lockSaid'), 'Waiting for administrator approval…', 'work');
+  const r = await setLock(want);
+  busy(sw, false);
+  paintLock();
+  if (!r || !r.ok) {
+    $('lockSaid').hidden = false;
+    said($('lockSaid'), (r && r.error) || 'Windows would not take that.', 'bad');
+  } else if (r.said && !(r.lock && (r.lock.problems || []).length)) {
+    // What the firewall itself reported, when reading the machine back did
+    // not already say it.
+    $('lockSaid').hidden = false;
+    said($('lockSaid'), [r.said, lockFlaws()].filter(Boolean).join(' '), 'bad');
+  }
 });
 
 /* Whether exit addresses may be sent to the IP-owner lookup at all. */

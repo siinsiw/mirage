@@ -50,6 +50,7 @@ changes a feature updates its row.
 | Version in About | yes | yes | Windows: Settings → About this copy |
 | Check for a newer version, only when pressed | yes | yes | Windows: About this copy → Check (desktop-v* releases); Android: Settings → About → Check for a newer version (android-v* releases) |
 | Kill switch holds when the tunnel program itself dies | yes | n/a | Windows: Windows Firewall blocks all but Mirage, sing-box, gost and the LAN until reconnect, Disconnect or reopening Mirage; Android: Android's own always-on VPN / block-without-VPN settings |
+| "Internet only through Mirage": offline whenever not connected, from Windows starting (opt-in lock) | yes | n/a | Windows: the same Windows Firewall hold kept in place, lifted only by turning the lock off; does not hold programs with their own allow rules, and says which; Android: Android's own always-on VPN / block-without-VPN settings |
 | Note before the Windscribe sign-in (extension-style login, account risk) | yes | yes | once per run on Windows, once ever on Android |
 | Neutral flag for Iran as a setting | no | yes | Android: Settings; the Lion and Sun stays the default |
 | Setup after sign-in picks its lookup route and logs failures | yes | n/a | Windows: direct DoH, else a local proxy that answers; `.state/setup.log` |

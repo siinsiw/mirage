@@ -1463,9 +1463,11 @@ class Engine:
         machine is pointed at us now."""
         # The firewall's hold counts: it is the kill switch still at work
         # after the adapter went, and lifting it before the next worker is
-        # up would put the seconds in between on the bare line.
+        # up would put the seconds in between on the bare line. The lock's
+        # hold does not: it is there whether or not anything was connected,
+        # and no switch lifts it.
         return bool(self.kill_switch
-                    and (self.engaged() or self.tun.held_by_firewall()))
+                    and (self.engaged() or self.tun.held_by_kill_switch()))
 
     def engaged(self):
         """Whether Windows is pointed at this port, either way."""
@@ -1483,6 +1485,22 @@ class Engine:
             return False
         return bool((self.kill_switch and self.engaged())
                     or self.tun.held_by_firewall())
+
+    def kill_holding(self):
+        """What a drop finds: whether the kill switch is keeping the line
+        held, so the window says Blocked and leaves things as they are -
+        or not, and the machine is put back the way Disconnect would.
+
+        With the kill switch on that is blocked(), as it always was. With it
+        off, the lock's hold does not count: it is there whatever happened
+        to the connection, so the drop is still tidied up - the proxy
+        setting put back, the adapter's leftovers cleared - and the lock
+        goes on holding by itself."""
+        if self.running():
+            return False
+        if self.kill_switch:
+            return bool(self.engaged() or self.tun.held_by_firewall())
+        return bool(self.tun.held_by_kill_switch())
 
     def connect(self, country, progress, provider=None, only=None,
                 city=None):
@@ -2012,6 +2030,10 @@ class Engine:
                # Or held by the firewall, once the adapter itself is gone.
                'blocked': bool(not rec and ((self.kill_switch and engaged)
                                             or self.tun.held_by_firewall())),
+               # "Internet only through Mirage" is on: the firewall's hold
+               # is the resting state, and only a connection or turning the
+               # lock off gets anything out.
+               'locked': self.tun.locked(),
                'killSwitch': self.kill_switch,
                'owed_restore': bool(self.sysproxy.stashed())}
         if rec:

@@ -111,7 +111,8 @@ To erase Mirage's data on Windows: quit it from the tray, then delete the
 `%LOCALAPPDATA%\Mirage` folder (and `%LOCALAPPDATA%\Relay`, if a copy from
 before the rename left one) and the folder the app was extracted to. If a
 kill switch firewall block is still in place, opening Mirage once before
-deleting it lifts the block.
+deleting it lifts the block. If the lock ("Internet only through Mirage") is
+on, turn it off in Settings first: opening Mirage does not lift that one.
 
 ## Android
 

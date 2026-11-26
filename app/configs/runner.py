@@ -209,9 +209,22 @@ class Runner:
         return bool((self.kill_switch() and self.engaged())
                     or self.engine.tun.held_by_firewall())
 
+    def kill_holding(self):
+        """What a drop finds: blocked() with this section's kill switch on,
+        and with it off only a hold that is the kill switch's own - never
+        the lock's, which stays whatever the connection did
+        (Engine.kill_holding)."""
+        if self.alive():
+            return False
+        if self.kill_switch():
+            return bool(self.engaged() or self.engine.tun.held_by_firewall())
+        return bool(self.engine.tun.held_by_kill_switch())
+
     def holding(self):
+        # The lock's hold is not a switch's to keep: it stays by itself.
         return bool(self.kill_switch()
-                    and (self.engaged() or self.engine.tun.held_by_firewall()))
+                    and (self.engaged()
+                         or self.engine.tun.held_by_kill_switch()))
 
     def status(self):
         on = self.alive()
@@ -222,6 +235,7 @@ class Runner:
                'routeWith': (self.mode if on and self.mode else self.want_mode()),
                'tun': self.mode == 'tun' and on,
                'blocked': self.blocked() if self.port else False,
+               'locked': self.engine.tun.locked(),
                'killSwitch': self.kill_switch(),
                'owed_restore': bool(self.sysproxy.stashed()),
                'configs': True}
