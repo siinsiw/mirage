@@ -3,6 +3,7 @@ package mirage
 import (
 	"encoding/json"
 	"errors"
+	"net"
 	"time"
 
 	"github.com/siinsiw/ovpn-pin/mobile/core"
@@ -92,6 +93,13 @@ func ExportLinksJSON(host string, port int, edge, exportID, slots, ss string) (s
 		return "", errors.New("the slots are not a list: " + err.Error())
 	}
 	srv := core.ExportServer{Host: host, Port: port, Edge: edge, ID: exportID}
+	// A server by address with a real certificate on the second port (the
+	// Mirage panel's enable-ip-cert.sh) gets links other apps accept
+	// without allowInsecure. Checked here, a few seconds at most, because
+	// a wrong guess either way gives links that do not connect.
+	if net.ParseIP(host) != nil && core.TrustedByCA(host, core.CATrustedPort, 4*time.Second) {
+		srv.TrustedPort = core.CATrustedPort
+	}
 	if ss != "" {
 		var s core.MirageKeySS
 		if err := json.Unmarshal([]byte(ss), &s); err == nil && s.Password != "" && s.Port > 0 {

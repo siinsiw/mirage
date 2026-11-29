@@ -85,6 +85,52 @@ def test_links_by_address():
     assert u.port == 443
 
 
+def test_links_by_address_with_a_real_certificate():
+    # A Let's Encrypt certificate for the address on the trusted port: the
+    # links go there and stop asking the device to skip the check.
+    rows = export.links('203.0.113.7', 'x1', [{'k': 2, 'name': 'Mirage · France'}],
+                        trusted_port=8443)
+    u = urllib.parse.urlsplit(rows[0]['vless'])
+    q = dict(urllib.parse.parse_qsl(u.query))
+    assert u.port == 8443 and 'allowInsecure' not in q and q['security'] == 'tls'
+    # Named, or Xray-based apps send no SNI to a bare address and refuse it.
+    assert q['sni'] == '203.0.113.7' and q['host'] == '203.0.113.7'
+    vm = json.loads(base64.b64decode(rows[0]['vmess'][len('vmess://'):]))
+    assert vm['port'] == '8443' and 'allowInsecure' not in vm
+    assert vm['sni'] == '203.0.113.7' and vm['host'] == '203.0.113.7'
+    # A server by name already has a real certificate; nothing moves.
+    named = export.links('mirage.example.com', 'x1', [{'k': 1, 'name': 'M'}],
+                         trusted_port=8443)
+    assert urllib.parse.urlsplit(named[0]['vless']).port == 443
+
+
+def test_trusted_by_ca_remembers_its_answer():
+    # A second export soon after does not wait on the same port again.
+    calls = []
+    real = export.socket.create_connection
+
+    def refuse(addr, timeout=None):
+        calls.append(addr)
+        raise OSError('refused')
+    export.socket.create_connection = refuse
+    try:
+        assert export.trusted_by_ca('198.51.100.9', 8443) is False
+        assert export.trusted_by_ca('198.51.100.9', 8443) is False
+        assert calls == [('198.51.100.9', 8443)]
+        export._ca_seen[('198.51.100.9', 8443)] = (-export.CA_RECHECK, False)
+        export.trusted_by_ca('198.51.100.9', 8443)
+        assert len(calls) == 2  # asked again once the answer is old
+    finally:
+        export.socket.create_connection = real
+        export._ca_seen.pop(('198.51.100.9', 8443), None)
+
+
+def test_trusted_by_ca_refuses_what_it_cannot_check():
+    # Nothing listening, and a port out of range: never "trusted".
+    assert export.trusted_by_ca('127.0.0.1', 1, timeout=1) is False
+    assert export.trusted_by_ca('127.0.0.1', 0) is False
+
+
 def test_links_carry_the_servers_port():
     # A server whose 443 belongs to something else (an Xray): both kinds of
     # link dial the port its key named, as the phone's do.

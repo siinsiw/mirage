@@ -18,6 +18,7 @@ package core
 
 import (
 	"crypto/sha1"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -26,6 +27,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 // MirageKeyExport is what a key says about the server's exported locations.
@@ -93,6 +96,61 @@ type ExportServer struct {
 	Edge string
 	ID   string // the key's x.id
 	SS   *MirageKeySS
+	// TrustedPort, for a server by address, is a port where it also serves
+	// a certificate any device checks by itself - a Let's Encrypt IP
+	// certificate, as the Mirage panel's enable-ip-cert.sh sets up on 8443.
+	// The caller sets it only after TrustedByCA said so; 0 keeps the links
+	// on Port with allowInsecure, which Xray-based apps no longer honour.
+	TrustedPort int
+}
+
+// CATrustedPort is where enable-ip-cert.sh puts the real certificate.
+const CATrustedPort = 8443
+
+// TrustedByCA says whether host:port presents a certificate this device's
+// own roots accept for host (an IP is checked against the certificate's IP
+// addresses). Checked, never assumed, before links stop asking to skip the
+// check: a link without allowInsecure to a self-signed port fails outright.
+// The answer is remembered for caRecheck (see caSeen).
+func TrustedByCA(host string, port int, timeout time.Duration) bool {
+	if !validPort(port) {
+		return false
+	}
+	key := net.JoinHostPort(host, strconv.Itoa(port))
+	caMu.Lock()
+	seen, ok := caSeen[key]
+	caMu.Unlock()
+	if ok && time.Since(seen.at) < caRecheck {
+		return seen.ok
+	}
+	d := &net.Dialer{Timeout: timeout}
+	answer := false
+	if c, err := caDial(d, key, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}); err == nil {
+		c.Close()
+		answer = true
+	}
+	caMu.Lock()
+	caSeen[key] = caAnswer{at: time.Now(), ok: answer}
+	caMu.Unlock()
+	return answer
+}
+
+// caSeen keeps TrustedByCA's answer per host:port for caRecheck. It changes
+// only when the server's owner runs enable-ip-cert.sh, and a filtered port
+// would otherwise cost the whole timeout on every export.
+var (
+	caMu      sync.Mutex
+	caSeen    = map[string]caAnswer{}
+	caRecheck = 10 * time.Minute
+	// caDial is tls.DialWithDialer; a test counts the calls through it.
+	caDial = func(d *net.Dialer, addr string, cfg *tls.Config) (*tls.Conn, error) {
+		return tls.DialWithDialer(d, "tcp", addr, cfg)
+	}
+)
+
+type caAnswer struct {
+	at time.Time
+	ok bool
 }
 
 // ExportLinks makes every slot's links.
@@ -101,6 +159,11 @@ func ExportLinks(srv ExportServer, slots []ExportSlot) ([]ExportLink, error) {
 		return nil, errors.New("this server's key has no exported locations - run the installer from this version again and paste its new key")
 	}
 	byIP := net.ParseIP(srv.Host) != nil
+	port := srv.Port
+	trusted := byIP && validPort(srv.TrustedPort)
+	if trusted {
+		port = srv.TrustedPort
+	}
 	addr := srv.Host
 	if !byIP && srv.Edge != "" && net.ParseIP(srv.Edge) != nil {
 		addr = srv.Edge
@@ -112,8 +175,8 @@ func ExportLinks(srv ExportServer, slots []ExportSlot) ([]ExportLink, error) {
 		}
 		id := SlotUUID(srv.ID, s.K)
 		l := ExportLink{K: s.K, Name: s.Name,
-			VLESS: vlessLink(id, addr, srv.Port, srv.Host, byIP, s.Name),
-			VMess: vmessLink(id, addr, srv.Port, srv.Host, byIP, s.Name)}
+			VLESS: vlessLink(id, addr, port, srv.Host, byIP, trusted, s.Name),
+			VMess: vmessLink(id, addr, port, srv.Host, byIP, trusted, s.Name)}
 		if s.K == 0 && srv.SS != nil {
 			l.SS = ssLink(srv.Host, srv.SS, s.Name)
 		}
@@ -127,15 +190,18 @@ func ExportLinks(srv ExportServer, slots []ExportSlot) ([]ExportLink, error) {
 // certificate of its own that no device will trust by itself, so the link
 // says to accept it - which is what the apps' pinning replaces, and these
 // clients have no way to pin.
-func vlessLink(id, addr string, port int, host string, byIP bool, name string) string {
+func vlessLink(id, addr string, port int, host string, byIP, trusted bool, name string) string {
 	q := url.Values{}
 	q.Set("encryption", "none")
 	q.Set("security", "tls")
 	q.Set("type", "ws")
 	q.Set("path", ExportVLESSPath)
-	if byIP {
+	if byIP && !trusted {
 		q.Set("allowInsecure", "1")
 	} else {
+		// A name, or an address with a real certificate for it. Spelled
+		// out for an address too: Xray-based apps send no SNI for a bare IP
+		// unless the link names it, and then refuse the certificate.
 		q.Set("sni", host)
 		q.Set("host", host)
 	}
@@ -145,15 +211,15 @@ func vlessLink(id, addr string, port int, host string, byIP bool, name string) s
 }
 
 // vmessLink is v2rayN's format: base64 of a JSON object, version 2.
-func vmessLink(id, addr string, port int, host string, byIP bool, name string) string {
+func vmessLink(id, addr string, port int, host string, byIP, trusted bool, name string) string {
 	m := map[string]string{
 		"v": "2", "ps": name, "add": addr, "port": strconv.Itoa(tlsPort(port)), "id": id, "aid": "0",
 		"scy": "auto", "net": "ws", "type": "none", "path": ExportVMessPath,
 		"tls": "tls", "fp": "chrome",
 	}
-	if byIP {
+	if byIP && !trusted {
 		m["allowInsecure"] = "1"
-	} else {
+	} else { // as in vlessLink
 		m["host"] = host
 		m["sni"] = host
 	}

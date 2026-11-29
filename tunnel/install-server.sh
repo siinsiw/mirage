@@ -543,11 +543,17 @@ NGX
         proxy_pass http://127.0.0.1:18080/api/;
         proxy_set_header Host \$host;
     }
+    # Extra doors other tools add (the Mirage panel, panel/install-panel.sh,
+    # drops its locations here), so running this again does not take them
+    # away.
+    include /etc/mirage/nginx.d/*.conf;
     location / { return 404; }
 }
 NGX
 } >> "$SITE"
 chmod 644 "$SITE"
+# nginx reads it as root; the directory only has to exist for the include.
+mkdir -p /etc/mirage/nginx.d
 ln -sf "$SITE" /etc/nginx/sites-enabled/
 nginx_ok
 systemctl enable --now nginx >/dev/null 2>&1 || true

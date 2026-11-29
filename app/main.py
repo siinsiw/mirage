@@ -3993,13 +3993,21 @@ class Api:
                 st = self._settings
                 x = st['tunnelExport']
                 edges = client.edges() or []
+                # A server by address with a real certificate on the second
+                # port (the Mirage panel's enable-ip-cert.sh): links there,
+                # without allowInsecure, which Xray-based apps refuse now.
+                trusted = None
+                host = st['tunnelDomain']
+                if (tunnel.is_address(host) and
+                        export.trusted_by_ca(host, export.CA_TRUSTED_PORT)):
+                    trusted = export.CA_TRUSTED_PORT
                 made = export.links(
-                    st['tunnelDomain'], x['id'],
+                    host, x['id'],
                     [{'k': 0, 'name': 'Mirage · server'}]
                     + [{'k': r['k'], 'name': r['name']} for r in rows
                        if not r.get('error')],
                     edge=edges[0] if edges else None, ss=st.get('tunnelSs'),
-                    port=self._tunnel_port())
+                    port=self._tunnel_port(), trusted_port=trusted)
                 by_k = {r['k']: r for r in rows}
                 for row in made:
                     extra = by_k.get(row['k']) or {}

@@ -1,11 +1,18 @@
 package core
 
 import (
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The installer derives the same UUIDs in Python - uuid.uuid5(NAMESPACE_URL,
@@ -89,6 +96,80 @@ func TestExportLinksByAddress(t *testing.T) {
 	// address itself, and its own certificate accepted.
 	if u.Host != "203.0.113.7:443" || u.Query().Get("allowInsecure") != "1" || u.Query().Get("sni") != "" {
 		t.Errorf("vless by address: %s", links[0].VLESS)
+	}
+}
+
+func TestExportLinksByAddressWithARealCertificate(t *testing.T) {
+	links, err := ExportLinks(ExportServer{Host: "203.0.113.7", ID: "x1", TrustedPort: 8443},
+		[]ExportSlot{{2, "Mirage · France"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, _ := url.Parse(links[0].VLESS)
+	// The certificate is checked by the device itself: the trusted port,
+	// and nothing asking it to skip the check.
+	if u.Host != "203.0.113.7:8443" || u.Query().Has("allowInsecure") || u.Query().Get("security") != "tls" {
+		t.Errorf("vless with a real certificate: %s", links[0].VLESS)
+	}
+	// Named, or Xray-based apps send no SNI to a bare address and refuse it.
+	if u.Query().Get("sni") != "203.0.113.7" || u.Query().Get("host") != "203.0.113.7" {
+		t.Errorf("vless with a real certificate names no sni: %s", links[0].VLESS)
+	}
+	raw, _ := base64.StdEncoding.DecodeString(strings.TrimPrefix(links[0].VMess, "vmess://"))
+	var vm map[string]string
+	if err := json.Unmarshal(raw, &vm); err != nil || vm["port"] != "8443" || vm["allowInsecure"] != "" ||
+		vm["sni"] != "203.0.113.7" || vm["host"] != "203.0.113.7" {
+		t.Errorf("vmess with a real certificate: %v %v", vm, err)
+	}
+	// A server by name has its own real certificate already; TrustedPort
+	// is only for addresses and changes nothing here.
+	named, _ := ExportLinks(ExportServer{Host: "mirage.example.com", ID: "x1", TrustedPort: 8443},
+		[]ExportSlot{{1, "Mirage"}})
+	if u, _ := url.Parse(named[0].VLESS); u.Port() != "443" {
+		t.Errorf("a named server moved to the trusted port: %s", named[0].VLESS)
+	}
+}
+
+func TestTrustedByCARemembersItsAnswer(t *testing.T) {
+	// A second export soon after does not wait on the same port again.
+	calls := 0
+	real := caDial
+	caDial = func(*net.Dialer, string, *tls.Config) (*tls.Conn, error) {
+		calls++
+		return nil, errors.New("refused")
+	}
+	const key = "198.51.100.9:8443"
+	t.Cleanup(func() {
+		caDial = real
+		caMu.Lock()
+		delete(caSeen, key)
+		caMu.Unlock()
+	})
+	if TrustedByCA("198.51.100.9", 8443, time.Second) || TrustedByCA("198.51.100.9", 8443, time.Second) {
+		t.Fatal("a refused port was taken as trusted")
+	}
+	if calls != 1 {
+		t.Fatalf("dialled %d times, want 1", calls)
+	}
+	caMu.Lock()
+	caSeen[key] = caAnswer{at: time.Now().Add(-caRecheck - time.Second)}
+	caMu.Unlock()
+	TrustedByCA("198.51.100.9", 8443, time.Second)
+	if calls != 2 {
+		t.Fatalf("an old answer was not checked again: %d dials", calls)
+	}
+}
+
+func TestTrustedByCARefusesSelfSigned(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer srv.Close()
+	host, port, _ := net.SplitHostPort(srv.Listener.Addr().String())
+	p, _ := strconv.Atoi(port)
+	if TrustedByCA(host, p, 2*time.Second) {
+		t.Fatal("a self-signed certificate was taken as trusted")
+	}
+	if TrustedByCA(host, 0, time.Second) {
+		t.Fatal("port 0 was taken as trusted")
 	}
 }
 
