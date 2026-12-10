@@ -15,14 +15,24 @@ import org.json.JSONObject
 /** The four looks the whole window takes, the desktop's data-state. */
 enum class Mode { OFF, BUSY, ON, FAIL }
 
-/** The way out the strip at the top chooses. */
+/** The way out: direct through a provider, or through your own server + provider exit. */
 enum class Way(val key: String, val label: String) {
     PROVIDER("surfshark", "Provider"),
     SERVER("single", "Your server"),
     SERVER_EXIT("multi", "Server + exit");
 
     companion object {
-        fun of(key: String?) = entries.firstOrNull { it.key == key } ?: PROVIDER
+        /** The two ways offered on the home screen (matching Windows). */
+        val OFFERED = listOf(PROVIDER, SERVER_EXIT)
+
+        /**
+         * A saved "single" (Your server, which exits at the Iran server itself)
+         * migrates to Server + exit, matching Windows.
+         */
+        fun of(key: String?): Way = when (key) {
+            SERVER_EXIT.key, SERVER.key -> SERVER_EXIT
+            else -> PROVIDER
+        }
     }
 }
 

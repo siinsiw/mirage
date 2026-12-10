@@ -692,7 +692,16 @@ class MirageCore(private val app: Application) {
                     Said.no("No account yet. Add one under Settings → Accounts.")
                 else -> Said.OK
             }
-            else -> if (_tunnel.value.ready) Said.OK
+            Way.SERVER_EXIT -> when {
+                !_tunnel.value.ready ->
+                    Said.no("Set up your server under Settings → Connection → Your own tunnel first.")
+                AppFiles.count(AppFiles.pinned(app)) == 0 ->
+                    Said.no("Server + exit also needs provider servers. Get them under Settings → Accounts.")
+                credentials(Accounts.SURFSHARK) == null && credentials(Accounts.WINDSCRIBE) == null ->
+                    Said.no("Server + exit also needs a provider account. Add one under Settings → Accounts.")
+                else -> Said.OK
+            }
+            Way.SERVER -> if (_tunnel.value.ready) Said.OK
                 else Said.no("Set the domain and passwords under Settings → Your own tunnel first.")
         }
     }
@@ -1327,8 +1336,9 @@ class MirageCore(private val app: Application) {
     }
 
     fun setWay(way: Way) {
-        prefs.edit().putString(Keys.MODE, way.key).apply()
-        _way.value = way
+        val chosen = if (way == Way.SERVER) Way.SERVER_EXIT else way
+        prefs.edit().putString(Keys.MODE, chosen.key).apply()
+        _way.value = chosen
     }
 
     /** Takes effect on the next connect: routes are fixed when the tun is built. */

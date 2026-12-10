@@ -254,7 +254,7 @@ fun Root(core: MirageCore) {
                 paused = !foreground || over != Over.NONE || over2 != Over2.NONE,
                 onProvider = { provider -> addFor = provider; over2 = Over2.ADD_ACCOUNT },
                 onServer = {
-                    core.setWay(Way.SERVER)
+                    core.setWay(Way.SERVER_EXIT)
                     prefsStart = "connection"
                     over = Over.PREFS
                 },
@@ -285,7 +285,18 @@ fun Root(core: MirageCore) {
             onSettings = { prefsStart = "menu"; over = Over.PREFS },
             onConfigs = { over = Over.CONFIGS },
             onIranDirect = { core.setSplitIran(it) },
-            onWay = { core.setWay(it) },
+            onOpenSetup = { page -> prefsStart = page; over = Over.PREFS },
+            onWay = { next ->
+                core.setWay(next)
+                if (conn.mode == Mode.ON) {
+                    val ok = when (next) {
+                        Way.PROVIDER -> hasCredentials && serverCount > 0
+                        Way.SERVER_EXIT -> tunnel.ready && hasCredentials && serverCount > 0
+                        Way.SERVER -> tunnel.ready
+                    }
+                    if (ok) connect(picked)
+                }
+            },
             onPick = { over = Over.PICKER },
             onAct = {
                 when (conn.mode) {
@@ -330,7 +341,8 @@ fun Root(core: MirageCore) {
             down = traffic.downRate, up = traffic.upRate,
             ping = countries.firstOrNull { it.code.equals(nowCode, ignoreCase = true) }?.ping,
             canAct = conn.mode == Mode.BUSY || conn.mode == Mode.ON ||
-                (if (way == Way.PROVIDER) hasCredentials && serverCount > 0 else tunnel.ready),
+                (if (way == Way.PROVIDER) hasCredentials && serverCount > 0
+                 else tunnel.ready && hasCredentials && serverCount > 0),
             onAct = actNow,
         )
 
@@ -467,11 +479,10 @@ private fun hintOf(
             "Tunnel closed. Carried for $closedMinutes minute${if (closedMinutes == 1) "" else "s"}." to false
         closedMinutes != null -> "Tunnel closed." to false
         !loaded -> "" to false
-        way == Way.PROVIDER && serverCount == 0 ->
-            "No servers yet. Get them under Settings → Accounts." to false
-        way == Way.PROVIDER && !hasCredentials ->
-            "Add an account under Settings → Accounts to connect." to false
+        way == Way.PROVIDER && (!hasCredentials || serverCount == 0) -> "" to false
         way == Way.PROVIDER -> "$countries countries ready." to false
+        way == Way.SERVER_EXIT && hasCredentials && serverCount > 0 ->
+            "$countries countries ready via your server." to false
         else -> "" to false
     }
 }

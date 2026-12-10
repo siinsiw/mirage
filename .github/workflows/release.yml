@@ -150,6 +150,13 @@ jobs:
             Configs and the sign-in go in from inside the app; no cable is
             needed.
 
+            New in 0.3.5: both connection modes — Provider (direct, without an
+            Iran server) and Server + exit (through your own server, then out by
+            the picked location) — are now always shown on the home screen,
+            whether a server has been added or not. Tapping the other mode while
+            connected switches live; any saved "Your server" setting moves to
+            Server + exit.
+
             New in 0.3.3: Iran direct, on by default - Iranian sites, servers
             and apps go straight out on the phone's own network, everything
             else through the tunnel. One switch on the home screen turns it

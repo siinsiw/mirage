@@ -124,4 +124,14 @@ class ModelsTest {
         assertEquals(4, got.maxIps)
         assertEquals("Nothing to pin.", got.blockers.single().say)
     }
+
+    @Test
+    fun wayMigrationAndTwoModes() {
+        assertEquals(listOf(app.mirage.data.Way.PROVIDER, app.mirage.data.Way.SERVER_EXIT), app.mirage.data.Way.OFFERED)
+        assertEquals(app.mirage.data.Way.PROVIDER, app.mirage.data.Way.of("surfshark"))
+        assertEquals(app.mirage.data.Way.PROVIDER, app.mirage.data.Way.of(null))
+        assertEquals(app.mirage.data.Way.SERVER_EXIT, app.mirage.data.Way.of("multi"))
+        // Previously saved "single" (Your server) migrates to Server + exit.
+        assertEquals(app.mirage.data.Way.SERVER_EXIT, app.mirage.data.Way.of("single"))
+    }
 }

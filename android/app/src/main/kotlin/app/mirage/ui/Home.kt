@@ -105,8 +105,15 @@ data class HomeState(
     /** A split change is waiting for the next connect. */
     val splitPending: Boolean = false,
 ) {
+    /** Whether a provider account and pinned servers are ready. */
+    val providerReady get() = hasCredentials && serverCount > 0
+
     /** Whether the chosen way out has what it needs to start. */
-    val canStart get() = if (way == Way.PROVIDER) hasCredentials && serverCount > 0 else tunnelReady
+    val canStart get() = when (way) {
+        Way.PROVIDER -> providerReady
+        Way.SERVER_EXIT -> tunnelReady && providerReady
+        Way.SERVER -> tunnelReady
+    }
 }
 
 /*
@@ -141,6 +148,8 @@ fun Home(
     onConfigs: () -> Unit = {},
     /** The Iran direct switch: the split tunnel's Iran preset. */
     onIranDirect: (Boolean) -> Unit = {},
+    /** Jump straight to "connection" or "accounts" in Settings when the chosen mode needs setup. */
+    onOpenSetup: (String) -> Unit = {},
 ) {
     // Where the scene's own box and the band are on screen: the map puts its
     // country in the middle of the band, not in the middle of the screen.
@@ -183,10 +192,10 @@ fun Home(
                     .padding(horizontal = gutter),
             ) {
                 FillColumn(screen, flex = 2, least = 132.dp) {
-                    TopBar(s, onLog, onDrop, onSettings, onWay, onConfigs)
+                    TopBar(s, onLog, onDrop, onSettings, onConfigs)
                     Readout(s, onAct, onCopy)
                     Band(s, Modifier.onGloballyPositioned { band = it.boundsInRoot() })
-                    Foot(s, onPick, onAct, onWay, onIranDirect)
+                    Foot(s, onPick, onAct, onWay, onIranDirect, onOpenSetup)
                 }
             }
         }
@@ -209,37 +218,15 @@ private fun connectedCode(s: HomeState): String {
 
 // -- the bar ------------------------------------------------------------------------------
 
-private val WAY_NOTE = mapOf(
-    Way.PROVIDER to "The provider's proxy: every country, slow uploads",
-    Way.SERVER to "Your own server through a CDN: the steadiest",
-    Way.SERVER_EXIT to "Your server, out by a provider exit",
-)
-
 private val WAY_ICON = mapOf(
     Way.PROVIDER to Glyph.globe,
     Way.SERVER to Glyph.tower,
     Way.SERVER_EXIT to Glyph.route,
 )
 
-/** The ways out that can work now: a provider needs an account and servers, your server needs the tunnel set up. */
-private fun waysOf(s: HomeState): List<Way> {
-    val provider = s.hasCredentials && s.serverCount > 0
-    return Way.entries.filter {
-        when (it) {
-            Way.PROVIDER -> provider
-            Way.SERVER -> s.tunnelReady
-            Way.SERVER_EXIT -> s.tunnelReady && provider
-        }
-    }
-}
-
 @Composable
 private fun TopBar(s: HomeState, onLog: () -> Unit, onDrop: () -> Unit, onSettings: () -> Unit,
-                   onWay: (Way) -> Unit, onConfigs: () -> Unit) {
-    val ways = waysOf(s)
-    LaunchedEffect(ways) {
-        if (ways.isNotEmpty() && s.way !in ways) onWay(ways.first())
-    }
+                   onConfigs: () -> Unit) {
     Row(Modifier.fillMaxWidth().padding(top = Space.x2), verticalAlignment = Alignment.CenterVertically) {
         IconButton(Glyph.menu, "Settings", onSettings, tint = app.mirage.ui.theme.Mirage.bright)
         Spacer(Modifier.weight(1f))
@@ -462,12 +449,14 @@ private fun ExitTip(s: HomeState, code: String, modifier: Modifier) {
 
 // -- the foot -------------------------------------------------------------------------------
 
-private const val WAY_NEEDS_TUNNEL = "Set the domain and passwords under Settings → Your own tunnel first."
+private const val WAY_NEEDS_TUNNEL = "Add your server under Settings → Connection → Your own tunnel."
+private const val WAY_NEEDS_PROVIDER = "Add a provider account under Settings → Accounts."
 
-/** Anything the screen has to say, then the server card. */
+/** Anything the screen has to say, then the two ways out, the location card, and Connect. */
 @Composable
 private fun Foot(
-    s: HomeState, onPick: () -> Unit, onAct: () -> Unit, onWay: (Way) -> Unit, onIranDirect: (Boolean) -> Unit,
+    s: HomeState, onPick: () -> Unit, onAct: () -> Unit, onWay: (Way) -> Unit,
+    onIranDirect: (Boolean) -> Unit, onOpenSetup: (String) -> Unit,
 ) {
     Column(Modifier.fillMaxWidth().padding(top = Space.x2, bottom = Space.x3)) {
         AnimatedVisibility(s.hint.isNotEmpty()) {
@@ -475,11 +464,25 @@ private fun Foot(
                 textAlign = TextAlign.Center), maxLines = 4, overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.fillMaxWidth().padding(bottom = Space.x3, start = Space.x2, end = Space.x2))
         }
-        val ready = s.way == Way.PROVIDER || s.tunnelReady
-        AnimatedVisibility(!ready) {
-            Text(WAY_NEEDS_TUNNEL, style = Type.caption.copy(color = Tone.fail, textAlign = TextAlign.Center),
-                modifier = Modifier.fillMaxWidth().padding(bottom = Space.x3))
+        val missing: Pair<String, String>? = when {
+            s.way == Way.SERVER_EXIT && !s.tunnelReady -> WAY_NEEDS_TUNNEL to "connection"
+            !s.providerReady -> WAY_NEEDS_PROVIDER to "accounts"
+            else -> null
         }
+        AnimatedVisibility(missing != null) {
+            missing?.let { (msg, target) ->
+                val noticeShape = RoundedCornerShape(12.dp)
+                Text(msg, style = Type.caption.copy(color = Tone.fail, textAlign = TextAlign.Center),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = Space.x3)
+                        .clip(noticeShape)
+                        .press(true, noticeShape, onClick = { onOpenSetup(target) })
+                        .padding(horizontal = Space.x3, vertical = Space.x2))
+            }
+        }
+        WayCards(s, onWay)
+        Spacer(Modifier.height(Space.x3))
         ServerCard(s, onPick)
         Spacer(Modifier.height(Space.x3))
         val mode = s.conn.mode
@@ -501,41 +504,60 @@ private fun Foot(
         val shape = RoundedCornerShape(16.dp)
         IranDirectRow(s.split, s.splitPending, onIranDirect,
             Modifier.clip(shape).glass(shape, solid = false).border(1.dp, Tone.stroke, shape), short = true)
-        Spacer(Modifier.height(Space.x3))
-        WayCards(s, onWay)
     }
 }
 
 /**
- * The ways out, as three cards side by side under Connect - never a menu.
- * Only the ways that can work now are drawn; with one there is nothing to
- * choose and the row is not drawn. Locked while connecting.
+ * The two connection modes, ALWAYS shown side by side regardless of whether
+ * an Iran server has been added yet:
+ *   - Provider: straight to the provider exit (without Iran server)
+ *   - Server + exit: through your own server, then out by the picked exit
+ * Locked while connecting.
  */
 @Composable
 private fun WayCards(s: HomeState, onWay: (Way) -> Unit) {
-    val ways = waysOf(s)
-    if (ways.size < 2) return
     val busy = s.conn.mode == Mode.BUSY
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Space.x2)) {
-        for (w in ways) {
-            val on = w == s.way
+        for (w in Way.OFFERED) {
+            val on = w == s.way || (w == Way.SERVER_EXIT && s.way == Way.SERVER)
+            val ready = if (w == Way.PROVIDER) s.providerReady else s.tunnelReady && s.providerReady
+            val note = when (w) {
+                Way.PROVIDER -> if (s.providerReady) "Direct · no server" else "Needs account"
+                Way.SERVER_EXIT -> when {
+                    s.tunnelReady && s.providerReady -> "Via your server"
+                    !s.tunnelReady -> "Add server first"
+                    else -> "Needs account"
+                }
+                Way.SERVER -> "Via your server"
+            }
             val shape = RoundedCornerShape(16.dp)
-            Column(
+            Row(
                 Modifier
                     .weight(1f)
-                    .heightIn(min = 72.dp)
+                    .heightIn(min = 56.dp)
                     .press(enabled = !busy && !on, shape = shape, sink = true, onClick = { onWay(w) })
                     .clip(shape)
-                    .glass(shape, solid = false)
-                    .border(if (on) 1.5.dp else 1.dp, if (on) Tone.text2 else Tone.stroke, shape)
-                    .graphicsLayer { alpha = if (busy) 0.45f else 1f }
-                    .padding(horizontal = 8.dp, vertical = 10.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(3.dp),
+                    .glass(shape, solid = on)
+                    .border(
+                        if (on) 1.5.dp else 1.dp,
+                        if (on) app.mirage.ui.theme.Accent.mid else Tone.stroke,
+                        shape,
+                    )
+                    .graphicsLayer { alpha = if (busy) 0.45f else if (!ready && !on) 0.72f else 1f }
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(w.label, style = Type.strong.copy(fontSize = 13.sp, textAlign = TextAlign.Center), maxLines = 1)
-                Text(WAY_NOTE.getValue(w), style = Type.caption.copy(fontSize = 11.sp, lineHeight = 14.sp,
-                    textAlign = TextAlign.Center), maxLines = 3)
+                Icon(WAY_ICON.getValue(w), null, Modifier.size(18.dp),
+                    tint = if (on) Tone.text else Tone.text2)
+                Column(Modifier.weight(1f)) {
+                    Text(w.label, style = Type.strong.copy(fontSize = 13.5.sp,
+                        color = if (on) Tone.text else Tone.text2), maxLines = 1,
+                        overflow = TextOverflow.Ellipsis)
+                    Text(note, style = Type.caption.copy(fontSize = 11.sp, lineHeight = 14.sp,
+                        color = if (!ready && on) Tone.fail else Tone.text3), maxLines = 1,
+                        overflow = TextOverflow.Ellipsis)
+                }
             }
         }
     }
